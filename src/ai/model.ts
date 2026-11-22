@@ -8,7 +8,7 @@ import type {
   GameSession,
   SeatId,
 } from '../gameplay/index.js';
-import type { ActionFamily, BarrageFollowUpStage, CandidateRequest, CandidateResult, ExtenderSite, FeedSource, GameAction, HqThrow, PlannedAttack, ProjectedPiece, ReachableHex, RuleExplanation, TraceCoverage } from '../rules/index.js';
+import type { ActionFamily, BarrageFollowUpStage, CandidateRequest, CandidateResult, ExtenderSite, FeedSource, FuelPreview, GameAction, HqThrow, PlannedAttack, ProjectedPiece, ReachableHex, RuleExplanation, TraceCoverage } from '../rules/index.js';
 
 export type BotPolicyId = string;
 
@@ -50,6 +50,8 @@ export interface BotActionAccess {
   readonly drawReach: (hexId: HexId) => ReadonlySet<string>;
   /** What these own units would count attacking `targetHexId` from beside it, per terrain the defender may choose (9.4b). */
   readonly attackStrength: (attackerIds: readonly PieceId[], targetHexId: HexId) => PlannedAttack;
+  /** What each fuel method (12.5c) would cost an own unit now, and the units each would newly fuel. */
+  readonly fuelPreview: (pieceId: PieceId) => readonly FuelPreview[];
 }
 
 /** What one seat remembers within the current phase/segment; reset when the step changes. */

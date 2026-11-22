@@ -1,6 +1,7 @@
 import { setHexControl } from '../../domain/map/index.js';
 import type { PieceState } from '../../domain/piece/index.js';
 import { previewRetreatChoice, settleDeclaredAttackerSupply } from '../combat/combat.js';
+import { overstackedHexes } from '../lifecycle/lifecycle.js';
 import { applyModeChange } from '../mode/mode.js';
 import { internalStocksOf, isCombatUnit, isHq, isTransportPoint, mobilityOf, pieceById, reTicksOf, stepOf, withInternalStocks } from '../pieces.js';
 import { capturePort } from '../port/port.js';
@@ -74,6 +75,7 @@ export const relocationSupplyFacts = (state: GameState, action: GameAction): rea
     if (!preview) return [];
     const after = preview.state;
     const units = own();
+    const overstackedBefore = new Set(overstackedHexes(state, action.actorId));
     return [
       fact('supply.retreatTraceLost', units.filter(piece => pieceHasTrace(state, piece) && !pieceHasTrace(after, pieceById(after, piece.id)!)).length),
       fact('supply.retreatUnfed', units.filter(piece => {
@@ -81,6 +83,8 @@ export const relocationSupplyFacts = (state: GameState, action: GameAction): rea
         return availableRationTokens(after, next) < eatOffMapCost(reTicksOf(after, next));
       }).length),
       fact('supply.retreatForcedLosses', preview.additionalLosses),
+      // 4.8a: own Hexes this retreat leaves over the stacking limit; when the segment ends the owner eliminates units there.
+      fact('stacking.retreatOverstackedHexes', overstackedHexes(after, action.actorId).filter((hexId) => !overstackedBefore.has(hexId)).length),
     ];
   }
   if (action.kind !== 'CHANGE_MODE' && action.kind !== 'MOVE_PIECE') return [];

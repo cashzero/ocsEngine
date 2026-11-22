@@ -201,11 +201,19 @@ export const respondToDecision = (context: BotDecisionContext, situation: Situat
         const losses = value('supply.retreatForcedLosses');
         const unfed = value('supply.retreatUnfed');
         const trace = value('supply.retreatTraceLost');
+        // heuristic@95: a Hex the retreat leaves over 10 RE loses whole units when the segment ends (4.8a).
+        const overstacked = Number(value('stacking.retreatOverstackedHexes') ?? 0);
         return explanation.allowed && typeof losses === 'number' && typeof unfed === 'number' && typeof trace === 'number'
-          ? [{ option, losses, unfed, trace }] : [];
-      }).sort((a, b) => a.losses - b.losses || a.unfed - b.unfed || a.trace - b.trace);
+          ? [{ option, overstacked, losses, unfed, trace }] : [];
+      }).sort((a, b) => a.overstacked - b.overstacked || a.losses - b.losses || a.unfed - b.unfed || a.trace - b.trace);
       const best = rated[0];
-      const tied = best ? rated.filter(r => r.losses === best.losses && r.unfed === best.unfed && r.trace === best.trace).map(r => r.option) : hexOptions;
+      // heuristic@95: when every common retreat overstacks, the units retreat one at a time (9.12c), each to its own Hex.
+      // A v94 census lost 23 whole units in 20 games to retreats into a friendly stack, e.g. 10 attackers into 8 RE.
+      if (best !== undefined && best.overstacked > 0 && has('split')) {
+        const split = respond(actions, 'split', 'retreat-supply', 'every common retreat Hex would exceed 10 RE (4.8a): retreat the units separately');
+        if (split) return { ...split, alternatives: [] };
+      }
+      const tied = best ? rated.filter(r => r.overstacked === best.overstacked && r.losses === best.losses && r.unfed === best.unfed && r.trace === best.trace).map(r => r.option) : hexOptions;
       const choice = safestHex(tied, situation) ?? options[0]!;
       const result = respond(actions, choice.id, 'retreat-supply', `minimize forced losses and supply risk, then enemy threat (${choice.label})`);
       // A dispatch rejection must not fall back to a retreat with unchecked supply risk.

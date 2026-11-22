@@ -22,6 +22,7 @@ const context = (state: GameState, memory: BotPhaseMemory): BotDecisionContext =
       drawReach: hexId => new Set((ruleEngine.queryDrawReach(state, actorId, hexId).value ?? []).map(String)),
       attackStrength: (attackerIds, targetHexId) => ruleEngine.queryAttackStrength(state, actorId, attackerIds, targetHexId).value!,
       projectedReach: (pieceId, fromHexId, mode) => ruleEngine.queryProjectedReach(state, actorId, pieceId, fromHexId, mode).value!,
+      fuelPreview: (pieceId) => ruleEngine.queryFuelPreview(state, actorId, pieceId).value ?? [],
       hqThrow: (hqId, fromHexId) => ruleEngine.queryHqThrow(state, actorId, hqId, fromHexId).value!,
       railArrivalReach: (fromHexId) => (ruleEngine.queryRailArrivalReach(state, actorId, fromHexId).value ?? []).map(({ hexId }) => hexId),
       extenderSite: (hexId) => ruleEngine.queryExtenderSite(state, actorId, hexId).value ?? { linked: false, drawHexIds: [] },

@@ -55,6 +55,7 @@ describe('supply gained by a real VP approach', () => {
           drawReach: hexId => new Set((ruleEngine.queryDrawReach(state, owner, hexId).value ?? []).map(String)),
           attackStrength: (attackerIds, targetHexId) => ruleEngine.queryAttackStrength(state, owner, attackerIds, targetHexId).value!,
           projectedReach: (pieceId, fromHexId, mode) => ruleEngine.queryProjectedReach(state, owner, pieceId, fromHexId, mode).value!,
+          fuelPreview: (pieceId) => ruleEngine.queryFuelPreview(state, owner, pieceId).value ?? [],
           hqThrow: (hqId, fromHexId) => ruleEngine.queryHqThrow(state, owner, hqId, fromHexId).value!,
           railArrivalReach: (fromHexId) => (ruleEngine.queryRailArrivalReach(state, owner, fromHexId).value ?? []).map(({ hexId }) => hexId),
           extenderSite: (hexId) => ruleEngine.queryExtenderSite(state, owner, hexId).value ?? { linked: false, drawHexIds: [] },

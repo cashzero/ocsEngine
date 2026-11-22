@@ -599,3 +599,118 @@ describe('Tier 2 + Tier 3 forensic audit bugfixes', () => {
     }
   });
 });
+
+const loadCensusFixture = (name: string): GameState => {
+  const { snapshot } = JSON.parse(gunzipSync(readFileSync(new URL(`./fixtures/${name}.state.json.gz`, import.meta.url))).toString());
+  const parsed = parseGameStateJson(snapshot);
+  if (!parsed.ok) throw new Error(`Cannot load ${name}`);
+  return parsed.value;
+};
+
+/**
+ * The policy's next decision at a position from the heuristic@94 self-play census (seeds 9800000-9800309), for the seat
+ * that acts there. Step notes start fresh: every own unit is done except those whose ids end with `focus`; with
+ * `modeUnset` those have not had their mode chosen yet.
+ */
+const decideAt = async (state: GameState, focus: string | null = null, modeUnset = false) => {
+  const fixture = await createGameplayFixture({ scenario: state.scenario, configuration: state.configuration });
+  const snapshot = serializeGameState(state);
+  const hash = await hashGameState(state);
+  if (!snapshot.ok || !hash.ok) throw new Error('Cannot serialize census fixture');
+  const initial = { ...fixture.session.save(), initialSnapshot: snapshot.value, currentSnapshot: snapshot.value, initialStateHash: hash.value, finalStateHash: hash.value };
+  const session = await fixture.engine.loadSession(JSON.stringify(initial));
+  session.start();
+  const actor = state.pendingDecision?.ownerId ?? state.sequence.actingPlayerId;
+  const seat = initial.bindings.find(({ playerId }) => playerId === actor)!;
+  const own = state.pieceState.pieces.filter((piece) => piece.ownerId === actor).map(({ id }) => id);
+  const done = new Set(own.filter((id) => focus === null || !String(id).endsWith(focus)));
+  const notes = new Map<string, unknown>([['heuristic', {
+    done, modeSet: new Set(modeUnset ? done : own), fueled: new Set(done), trucks: new Map(),
+    claims: { tokens: new Map(), unloaded: new Set() }, feedBudget: null, targets: null,
+    stranded: new Map(), hqCovered: new Set(), railDone: true, seaDone: true,
+  }]]);
+  return createHeuristicPolicy({ scenario: state.scenario, turnLimit: state.configuration.turnLimit }).decide({
+    seatId: seat.seatId, playerId: seat.playerId, view: session.getView(seat.seatId),
+    actions: createBotActionAccess(session, seat.seatId), memory: { stepKey: 'census', actions: 0, notes },
+    rng: createBotRng(7, hash.value, 0),
+  });
+};
+
+describe('heuristic@94 census fixes (heuristic@95)', () => {
+  it('a retreat preview reports the Hexes it overstacks (4.8a), and the attacker avoids them', async () => {
+    // 10 attackers took their option as a 1-hex retreat into 17,4, which already held 8 RE; heuristic@94 lost 9 whole units there.
+    const state = loadCensusFixture('retreat-overstack-9800206');
+    const actor = state.pendingDecision!.ownerId;
+    const overstacked = (choiceId: string) => {
+      const action = ruleEngine.getActionCandidates(state, { actorId: actor, kind: 'RESPOND_DECISION', pieceId: null, budget: 50 }).actions
+        .find((candidate) => candidate.kind === 'RESPOND_DECISION' && candidate.choiceId === choiceId)!;
+      return ruleEngine.explain(state, action).facts.find(({ key }) => key === 'stacking.retreatOverstackedHexes')?.value;
+    };
+    expect(overstacked('hex:17,4')).toBe(1);
+    expect(overstacked('hex:17,3')).toBe(0);
+    const decision = await decideAt(state);
+    expect(decision?.action).toMatchObject({ kind: 'RESPOND_DECISION' });
+    expect(decision?.action.kind === 'RESPOND_DECISION' && decision.action.choiceId).not.toBe('hex:17,4');
+  }, 60_000);
+
+  it('retreats the units separately when every common retreat Hex would overstack', () => {
+    const state = loadBarrageFixture();
+    const actor = state.sequence.actingPlayerId;
+    const projection = ruleEngine.projectForViewer(state, actor);
+    const situation = analyze(projection, actor, { scenario: state.scenario, turnLimit: state.configuration.turnLimit });
+    const options = [
+      { id: 'hex:1,1', label: 'All 3 units retreat to 1,1', hexId: '1,1' },
+      { id: 'hex:1,2', label: 'All 3 units retreat to 1,2', hexId: '1,2' },
+      { id: 'split', label: 'Retreat the units separately', hexId: null },
+    ];
+    const candidates = options.map((option) => ({ actionId: `cand:${option.id}`, actorId: actor, expectedRevision: state.revision,
+      kind: 'RESPOND_DECISION', decisionId: 'dec:retreat', choiceId: option.id })) as unknown as readonly GameAction[];
+    const context: BotDecisionContext = {
+      seatId: 'seat:test' as BotDecisionContext['seatId'], playerId: actor, rng: createBotRng(7, 'retreat', 0),
+      memory: { stepKey: 'retreat', actions: 0, notes: new Map() },
+      view: { projection, pendingDecision: { id: 'dec:retreat', kind: 'RETREAT_HEX', ownerId: actor, prompt: 'Retreat', options } } as unknown as BotDecisionContext['view'],
+      actions: {
+        families: () => ['RESPOND_DECISION'],
+        candidates: () => candidates,
+        explain: () => ({ explanation: { allowed: true, facts: factList({ 'supply.retreatForcedLosses': 0, 'supply.retreatUnfed': 0, 'supply.retreatTraceLost': 0, 'stacking.retreatOverstackedHexes': 1 }) } }),
+      } as unknown as BotDecisionContext['actions'],
+    };
+    expect(respondToDecision(context, situation)!.action).toMatchObject({ choiceId: 'split' });
+  });
+
+  it('fuels a lone mover of a formation by the Single-Unit Method (12.5c), not 1 SP for the formation', async () => {
+    const decision = await decideAt(loadCensusFixture('fuel-formation-9800200'), 'f2-recon:unit');
+    expect(decision?.action).toMatchObject({ kind: 'PAY_FUEL', method: 'SINGLE_UNIT' });
+  }, 60_000);
+
+  it('pays no fuel for a unit beside the enemy that would not move once fueled', async () => {
+    // heuristic@94 paid 1T here and the tank stayed where it was.
+    const decision = await decideAt(loadCensusFixture('fuel-adjacent-9800200'), 'independent-tank-1:unit');
+    expect(decision?.action.kind).not.toBe('PAY_FUEL');
+  }, 60_000);
+
+  it('digs no hedgehog where the enemy that can reach the hex is weaker than twice the strength in it', async () => {
+    // heuristic@94 spent 2 SP for Level 1 at 12,19 (attacker; enemy threat about equal to the stack); no enemy attacked it.
+    const decision = await decideAt(loadCensusFixture('hedgehog-threat-9800200'));
+    expect(decision?.action.kind === 'BUILD_HEDGEHOG' && decision.action.hexId === '12,19').toBe(false);
+  }, 60_000);
+
+  it('moves to a hex beside the enemy in Combat Mode when that mode reaches it too (5.4, 4.4b)', async () => {
+    const state = loadCensusFixture('combat-mode-9800200');
+    const decision = await decideAt(state, 'f1-combat-2:unit', true);
+    expect(decision?.action).toMatchObject({ kind: 'CHANGE_MODE', mode: 'COMBAT' });
+    // heuristic@94 moved there in Move Mode: no ZOC and the weaker side of the counter.
+    const changed = ruleEngine.applyAction(state, decision!.action);
+    expect(changed.ok).toBe(true);
+    const moved = await decideAt(changed.state, 'f1-combat-2:unit');
+    expect(moved?.action.kind === 'MOVE_PIECE' && moved.action.path.at(-1)).toBe('5,12');
+  }, 120_000);
+
+  it('counts the recovery of internal stocks (12.10e) against an attack', async () => {
+    // heuristic@94 attacked 15,12 at 4:1 with two attackers on internal stocks for a small expected gain.
+    const state = loadCensusFixture('internal-stocks-9800202');
+    const decision = await decideAt(state);
+    const internal = (action: GameAction) => Number(ruleEngine.explain(state, action).facts.find(({ key }) => key === 'combat.attackerInternalCount')?.value ?? 0);
+    expect(decision?.action.kind === 'DECLARE_COMBAT' && decision.action.targetHexId === '15,12' && internal(decision.action) > 0).toBe(false);
+  }, 60_000);
+});

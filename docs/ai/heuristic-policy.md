@@ -1,8 +1,8 @@
-# Heuristic 策略（標準：heuristic@94）
+# Heuristic 策略（標準：heuristic@95）
 
 ## 範圍
 
-標準電腦策略 `heuristic@94` 如何做決定：各階段做什麼、目標分配與移動評分、補給保護、戰鬥、重建與待決回應，
+標準電腦策略 `heuristic@95` 如何做決定：各階段做什麼、目標分配與移動評分、補給保護、戰鬥、重建與待決回應，
 以及做過哪些嘗試、為什麼不採用。實作：`src/ai/policies/heuristic.ts`、權重 `src/ai/policies/heuristic-weights.ts`、
 待決回應 `src/ai/decisions.ts`。介面與邊界見 [architecture.md](architecture.md)，強度量測見 [evaluation.md](evaluation.md)。
 
@@ -99,7 +99,8 @@
   其他入場格只能由卡車從地圖邊緣拉。v78 攻方地圖上約 32 SP 中只有約 7 SP 在能上火車的格子。
 - **海運**：Box 中等待的先上岸（戰鬥單位先於 SP），再把遠離前線港口的貨物移到較近的港口。
 - **Hedgehog**（heuristic@10）：所有單位移動後，留在敵軍附近的單位築 hedgehog：先已持有的目標點，再其他鄰接敵軍的格；
-  補給堆扣掉一級的 8T 後仍須保留儲備，且不破壞口糧承諾。
+  補給堆扣掉一級的 8T 後仍須保留儲備，且不破壞口糧承諾。v95 起只在之後還有敵方玩家回合、能到達該格的敵軍戰力（`threatAt`）
+  至少是格內己方戰力的 2 倍（`hedgehogThreatRatio`），且能送到該格的 SP（`feedCoverage`）扣掉 8T 後仍有 8T（`hedgehogLocalReserve`）時才築。
 - **空軍**：在所有合法的空中砲擊階段派 Air Barrage 打己方單位相鄰或主攻目標且尚未 DG 的戰鬥單位（v92），並在 Refit Phase refit；其他任務與空中待決見「已知缺口」。
 - **設施砲擊**：砲兵把港口、機場與戰鬥單位的收益放在一起比較。設施使用獨立的 Facility Table 預測，規則見
   [artillery.md](../rule-engine/artillery.md)。
@@ -117,7 +118,7 @@
 | 一般戰後前進 | 第一個進入敵方格的單位也檢查共同口糧與 trace（v91：攻擊戰的攻方前進進入剛打空的對方目標格時不要求下一份口糧，其他單位的 trace 與口糧仍不能受損）；奪點時選有補給的最強單位；補強已奪下且受威脅的點時只用不造成任何 trace／口糧損失，且自己仍有 trace、有共同口糧或在最後一回合的單位（v92） |
 | Overrun | 以清空目標且進攻者存活為條件預判，計入宣告成本與內部存量消耗；不預支隨機俘獲的 SP |
 | 最後一次補給階段之後 | 不為不存在的下一頓預留口糧，其他 trace 保護照常 |
-| 撤退 | 依序比較：必受損失、無口糧單位數、trace 中斷數，再比敵方威脅 |
+| 撤退 | 依序比較：撤退後新增的己方超疊格數（`stacking.retreatOverstackedHexes`，4.8a：segment 結束時超過 10 RE 的格要由擁有者消滅單位）、必受損失、無口糧單位數、trace 中斷數，再比敵方威脅；所有共同撤退格都會超疊而規則提供 `split` 時，改為各單位分別撤退（9.12c，v95） |
 
 - **共同口糧**：每個單位只由一個可達來源支付，同來源的 RE 合計後進位；Supply 階段送出群組 `CHECK_SUPPLY`。
   不足時依 HQ、戰鬥單位、其他的優先序。分配搜尋上限 50,000 個節點，超過時回報未知而不是無解。
@@ -131,6 +132,9 @@
   回合時，扣分「攻擊者損失或 option 的期望值（上限 1）× 該點分差 VP × 25 × 0.25 × 出擊戰力占比」。
 - **地面砲擊（`barrageGroupsByCost: 1`，v92 預設；v93 修正效能與 `[1/2]`）**：對戰鬥單位按每個可支付的砲擊表價位，提供結果欄位最高的合法砲組（同價同欄優先較少砲兵；設施砲擊在價位分組查詢時亦保留單砲子集）。目標可見地面戰鬥單位均已 DG 時不再重複計入 DG 收益。`forecastBarrage` 依 OCS 10.0c 區分 `[1/2]`（有正確觀測且非 L3+ 壕溝計 `0.5` 步，否則 `0` 步，v93）。改以期望值 `barrageCombatGain` 評估跟攻增益：`P(DG) × combatGain + E[steps] × 10 − costT × 2.5`（門檻 2）；`barrageFollowUp` 僅掃描該目標格並於 `(actorId, targetHexId)` 快取，消除 200 候選截斷與重複全圖計算（v93）。空中砲擊只打主攻目標或己方單位相鄰且未 DG 的敵軍；每格每階段仍只能受一次砲擊（10.0e）。
 - **模式與燃料保護（v93）**：戰鬥單位於接近敵軍（≤ `stratSafeDistance + 2`）或接近目標（< `stratModeTargetDistance`）時主動由 `STRAT` 切回 `MOVE`，避免在距敵 4 格永久死鎖；單位（含戰鬥模式 `MA = 0` HQ）僅在目前面 `movement > 0` 時支付移動燃料。
+- **燃料只為會移動的單位付，並依使用者計價（v95）**：付燃料前先以 `projectedReach`（假設已加油）和移動評分找最佳終點，沒有任何終點的分數高於原地不動就不付。計費方式依實際受益單位計價（12.5c）：Formation／HQ Method 每次 1 SP（4T），只有它涵蓋的單位中（`fuelPreview` 的 `fueledPieceIds`）本階段會移動的數目 × 1T 不低於 4T 時才採用，否則付 Single-Unit 的 1T；同價時仍優先 Formation、HQ（燃料可用到本方 Clean Up）。
+- **零後悔 Combat Mode（v95）**：戰鬥單位將以 Move Mode 移動、而 Move Mode 的最佳終點鄰接敵軍時，若 Combat Mode 也到得了同一格就先改為 Combat Mode（5.4：換模式免費；4.4b：只有 Combat Mode 有 ZOC；Combat 面戰力較高）。
+- **內部存量的成本（v95）**：攻擊與 Overrun 評分另扣 `combat.attackerInternalCount × 2T × combatSupply`：以內部存量支付戰鬥補給的單位在 Supply Phase 由 Low 恢復要 2T（12.10e），v94 以前把它們當成免費。
 - **砲兵 Combat／Move 模式控制（v92）**：採用零後悔 `artilleryUnitMode` 比較 `projectedReach(..., 'COMBAT')` 與 `projectedReach(..., 'MOVE')` 的最佳目的地評分：僅當 Combat 面最佳格不輸 Move 面超過 2 分且落在安全護衛射界內時轉／維持 `COMBAT`（取得約 2 倍砲擊戰力，且已在目標射界內原地展開時略過不必要的燃料支出），否則轉／維持 `MOVE`（保留 14 MP 機動跟上戰線）。護衛射界格另計 `support-effort (+4)`／`support-attack (+2)`。
 
 設施砲擊逐一計算 Facility Table 的六個等機率結果，再扣除實際供補成本。港口收益包括四次損壞上限與取整後的
@@ -160,7 +164,7 @@
 | DEFENDER_LEAD／DEFENDER_TERRAIN | `DEFENDER_LEAD` 選對攻方 DRM 最低者（解析 `−`、`-`、`+`）；`DEFENDER_TERRAIN` 依 OCS 9.7a Combat Table 欄位索引選最低欄位（同欄再比原始賠率，v93） |
 | STEP_LOSS／ATTRITION_LOSS／OVERSTACK_ELIMINATION | 價值最低的單位 |
 | OPTION_SPLIT | 守目標點時僅在 `retreat === 0` 且吸收損失後仍有 step 存活（`combat.optionStepsLeft > 0`，v93）時少退優先，否則退卻保步；身為攻擊方而目標旁有己方持有、有戰鬥單位在上的目標點，且敵方之後還有回合時同理；攻擊戰的攻方（v88）與遭遇戰兩方（v91）攻擊對方持有的目標點、守方的損失加 option 不少於守方單位數、攻擊單位吸收後仍有 step 時，全以 step 損失吸收以保留前進資格；其他時候少損失優先 |
-| RETREAT_HEX | 見「補給保護」的撤退順序 |
+| RETREAT_HEX | 見「補給保護」的撤退順序（v95：先避免超疊，必要時 `split`） |
 | DISPLACEMENT_HEX | 敵方威脅最低的格 |
 | ADVANCE_HEX | 見「補給保護」；不讓持有點的唯一守軍前進；非目標點只在威脅 < 8 時前進 |
 | BREAKDOWN_ABSORPTION | 每 step 價值最高的單位 |
@@ -207,6 +211,7 @@
   遭遇戰兩方在 option 中保留前進資格（`meetingOptionAdvance`）。內容見下一節末段。
 - 結構性缺陷修正、期望值地面砲擊與零後悔砲兵模式控制（v92，使用者決定直接升級，2026-11-19：「Promote arty-v3」）：修復 10 項 AI／查詢缺陷（OCS 9.8 Surprise、敵方 DG／Strat／OOS 折損與不可動單位威脅半徑、攻擊子集合 `combatSubsets`、戰區配置 `minProbability` 先濾除後分配後勤、解除 `incomingRe` 重複計算與 `reOf` 預設、`RESUPPLY` 不覆寫戰區目標／集結者、`BARRAGE`/`COMBAT` 主攻對齊、`pickupFor` 實際卡車容量、`planCuts` 留強與 `railStep`/`moveBudget` 預算、全合法階段空中砲擊、`columnIndex < 3` 防呆與 `ADVANCE_HEX` `reinforce-vp` 條件），預設開啟 `barrageGroupsByCost: 1` 搭配 `barrageCombatGain` 期望值評分，並加入零後悔 `artilleryUnitMode`。40 局配對對戰凍結 `heuristic@91`：VP 每對 +1.45 ± 0.99（攻擊戰 +2.40 ± 1.10、遭遇戰 +0.50 ± 1.66，四格全正）、Kill − Loss +4.55 ± 2.02（t = 2.25，K/D 1.23 對 0.81）、Supply +0.03 ± 0.28（[證據](../quality/evidence/ai-v92-bugfix-artillery-2026-11-19/README.md)）。
 - Tier 1 缺陷修正與 BARRAGE 效能／正確性修正（v93，使用者決定直接升級，2026-11-20：「先promote目前的fix」）：修正 7 項 Tier 1 高頻缺陷（戰鬥模式 `MA = 0` HQ 不再付燃料、`DEFENDER_TERRAIN` 改比 Combat Table 欄位索引、`STRAT` 接近敵軍／目標主動切回 `MOVE`、`OPTION_SPLIT` 守點前確認 `optionStepsLeft > 0`、`pickupFor`/`seaStep` 落實 12.2a 與釋放失敗預約、孤立駐軍改為專用救援卡車避免綁架全隊卡車與提前快取 `dryHqs`、規則層 `RESOLVING` 期間 `availableTokens` 停止重複扣除戰鬥補給）以及 5 項 BARRAGE 與戰鬥候選修正（移除 `combat.ts` `reserveInto` 造成之 `traceScopeCache` 失效與 $O(N^2)$ 重算、`barrageFollowUp` 改為單目標掃描消除 200 候選截斷並將最慢決策由 11.3 秒降至 42–179 ms、`combatCandidatesFor` 濾除無資格鄰接單位與檢查 2 格相鄰、`forecastBarrage` 依 10.0c 計算 `[1/2]`、`DECLARE_AIR_MISSION` 預覽改用 `airLaunchHex`）。40 局配對對戰凍結 `heuristic@92`：VP 每對 +1.10 ± 0.90（攻擊戰 +1.30、遭遇戰 +0.90）、Kill − Loss +1.93 ± 1.72、Supply +0.28 ± 0.35（[證據](../quality/evidence/ai-v93-tier1-barrage-2026-11-20/README.md)）。
+- 錯誤動作統計的五項修正（v95，使用者決定升級，2026-11-22：「promote, commit and push」；40 局開發批，未跑事先登記的獨立批）：v94 自我對戰 40 局的重播統計找到撤退進入友軍堆疊而超疊（20 局消滅 23 個整單位）、燃料付費方式不看成本與付了不動（約 40% 的燃料）、攻方刺蝟陣地幾乎都不會被攻擊（攻方 SP 支出的 22%）、Combat Mode 到得了卻以 Move Mode 貼敵、內部存量當成免費。修正見「補給保護」「後勤」與「戰鬥與砲擊」各節的 v95 標記。40 局配對對戰凍結 `heuristic@94`：VP 每對 +1.15 ± 0.81（攻擊戰 +1.80 ± 1.20、遭遇戰 +0.50 ± 1.11）、Kill − Loss +2.12 ± 1.43（攻擊戰 +4.15 ± 1.45）、Supply −0.05 ± 0.43；攻方每局燃料 201T → 134T、刺蝟陣地 74T → 19T、超疊消滅 0.7 → 0（[證據](../quality/evidence/ai-v95-census-fixes-2026-11-20/README.md)）。
 
 ### heuristic@88 採用的五項（攻擊戰）
 

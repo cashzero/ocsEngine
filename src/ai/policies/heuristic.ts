@@ -1,6 +1,7 @@
 import type { HexId, PieceId } from '../../core/index.js';
 import type { OcsMode } from '../../domain/piece/index.js';
 import type { FeedSource, GameAction, RuleExplanation, RuleFact } from '../../rules/index.js';
+import { FUEL_COSTS } from '../../rules/tables/ocs-4.3.js';
 import { analyze, type ObjectiveView, type OwnUnit, type Situation } from '../analysis.js';
 import { respondToDecision } from '../decisions.js';
 import { hexesBetween, knowledgeOf, type BotGameFacts } from '../knowledge.js';
@@ -370,6 +371,8 @@ interface StepNotes {
   extender?: ExtenderPlan | null;
   /** extenderPlan: the Extender was formed this step; its other trucks go back to hauling. */
   extenderFormed?: boolean;
+  /** heuristic@95: whether each unit, fueled, would move rather than stay (the fuel method is priced by the units it serves). */
+  wouldMove?: Map<PieceId, boolean>;
 }
 
 /** What a truck is doing this Movement Segment (heuristic@78). Its actions run back to back (6.1g), leg after leg. */
@@ -1615,6 +1618,79 @@ const movementStep = (context: BotDecisionContext, situation: Situation, facts: 
   }
   let engagedCache: readonly HexId[] | null = null;
   const engaged = () => engagedCache ??= engagedEnemyHexes(situation);
+  const opponentTurnRemains = situation.turnsLeft > 0 || context.view.projection!.sequence.playerTurnIndex === 0;
+  // A combat unit's own trace applies 12.6f (the formation's common route) and 13.1d; others use the side's trace.
+  // heuristic@11: HQs and artillery too: an HQ's own throw does not supply itself (12.3b), and an HQ only supplies its
+  // own division (13.1d). An HQ's own throw does not feed itself either (12.3b): it needs a dump that reaches it directly.
+  const scoringInputs = (unit: OwnUnit) => ({
+    reach: unit.piece.role === 'COMBAT' || unit.piece.role === 'HQ' || unit.piece.role === 'ARTILLERY' ? unitCoverage(unit) : coverage,
+    feeds: unit.piece.role === 'COMBAT' || unit.piece.role === 'ARTILLERY' ? unitFeeds(unit) : unit.piece.role === 'HQ' ? context.actions.feedCoverage(unit.piece.id) : sideFeeds,
+    engaged: unit.piece.role === 'ARTILLERY' ? engaged() : [] as readonly HexId[],
+  });
+  /**
+   * heuristic@95: the best end of a move begun where the unit stands, in `mode` (its own when omitted), as if fueled
+   * (12.5a: projectedReach), scored as `scored` would be (the unit itself unless another mode is weighed); null when no
+   * hex scores above staying. It decides whether fuel is worth paying and whether Combat Mode reaches the same end.
+   */
+  const bestProjected = (unit: OwnUnit, mode?: OcsMode, scored: OwnUnit = unit): { hexId: HexId; score: number } | null => {
+    const { reach, feeds, engaged: near } = scoringInputs(unit);
+    const target = notes.targets!.get(unit.piece.id);
+    const score = (path: readonly HexId[]) => sum(scoreDestination(situation, scored, target, path, notes, reach, direct, front, w, feeds, opponentTurnRemains, effort, near));
+    const stay = score([unit.hexId]);
+    let best: { hexId: HexId; score: number } | null = null;
+    for (const { hexId } of context.actions.projectedReach(unit.piece.id, unit.hexId, mode)) {
+      if (hexId === unit.hexId) continue;
+      const value = score([unit.hexId, hexId]);
+      if (value > stay && (best === null || value > best.score)) best = { hexId, score: value };
+    }
+    return best;
+  };
+  /** Whether a unit with fuel paid would want to move this phase: Combat units toward their target, HQs and artillery unless deployed in place. */
+  const wantsToMove = (unit: OwnUnit): boolean => {
+    if (!((unit.profile?.movement ?? 0) > 0)) return false;
+    const target = notes.targets!.get(unit.piece.id);
+    if (unit.piece.role === 'COMBAT') return target !== undefined && hexesBetween(unit.hexId, target.hexId) > 0;
+    if (unit.piece.role !== 'ARTILLERY' || unit.piece.mode !== 'COMBAT') return true;
+    // Artillery already deployed in Combat Mode on a safe, escorted, supplied firing hex covering the effort/engaged target
+    // does not need to burn fuel just to stand still.
+    const enemyDistance = situation.nearestEnemy(unit.hexId).distance;
+    const range = Math.max(1, unit.profile?.range ?? 1);
+    const deployedInPlace = enemyDistance >= 2 && enemyDistance <= range
+      && (enemyDistance > w.artilleryEscortDistance || situation.friendlyAt(unit.hexId).some((other) => other.piece.id !== unit.piece.id && situation.isCombatUnit(other)))
+      && unitCoverage(unit).has(unit.hexId)
+      && ((effort !== null && hexesBetween(unit.hexId, effort.hexId) <= range)
+        || (effort === null && engaged().some((hexId) => hexesBetween(unit.hexId, hexId) <= range)));
+    return !deployedInPlace;
+  };
+  /**
+   * heuristic@95: the fuel payment for `unit` (12.5c), priced by the units it serves. The Formation and HQ Methods cost 1 SP
+   * and fuel every unit they cover; the Single-Unit Method costs 1T a unit. A shared payment is worth its price only for
+   * the covered units that would move this phase; otherwise the unit pays for itself. heuristic@1-94 always took the
+   * Formation, then HQ Method: in a v94 census 143 of 336 Formation payments in attack games moved one unit and 41 none.
+   */
+  const chooseFuel = (unit: OwnUnit): GameAction | undefined => {
+    const preview = context.actions.fuelPreview(unit.piece.id);
+    const single = preview.find(({ method }) => method === 'SINGLE_UNIT')?.tokens ?? FUEL_COSTS.singleUnit;
+    const wouldMove = (pieceId: PieceId): boolean => {
+      if (pieceId === unit.piece.id) return true;
+      notes.wouldMove ??= new Map();
+      let value = notes.wouldMove.get(pieceId);
+      if (value === undefined) {
+        const other = situation.own.find(({ piece }) => piece.id === pieceId);
+        value = other !== undefined && !notes.done.has(pieceId) && wantsToMove(other) && bestProjected(other) !== null;
+        notes.wouldMove.set(pieceId, value);
+      }
+      return value;
+    };
+    const saving = (action: GameAction): number => {
+      if (action.kind !== 'PAY_FUEL' || action.method === 'SINGLE_UNIT') return 0;
+      const option = preview.find(({ method }) => method === action.method);
+      return option === undefined ? Number.NEGATIVE_INFINITY : option.fueledPieceIds.filter(wouldMove).length * single - option.tokens;
+    };
+    return [...context.actions.candidates('PAY_FUEL', unit.piece.id)].map((action) => ({ action, saving: saving(action) }))
+      .sort((left, right) => right.saving - left.saving || fuelRank(left.action) - fuelRank(right.action))
+      .find(({ action }) => preservesRations(context, action))?.action;
+  };
   for (const unit of units) {
     const id = unit.piece.id;
     if (unit.piece.role === 'TRUCK') {
@@ -1624,13 +1700,12 @@ const movementStep = (context: BotDecisionContext, situation: Situation, facts: 
     }
     const target = notes.targets.get(id);
     const enemyDistance = situation.nearestEnemy(unit.hexId).distance;
-    const artilleryRange = Math.max(1, unit.profile?.range ?? 1);
     const artilleryEngaged = unit.piece.role === 'ARTILLERY' ? engaged() : [];
     // Mode first (5.4): Combat Mode near the enemy for strength and ZOC, Strat Mode far behind the lines.
     if (!notes.modeSet.has(id)) {
       notes.modeSet.add(id);
       // defenderCut: a cutting unit moves in Combat Mode, as its reach was planned, and exerts its ZOC there (4.5).
-      const wanted = unit.piece.role === 'COMBAT' && notes.cutPlan?.has(id) ? 'COMBAT'
+      let wanted: OcsMode | null = unit.piece.role === 'COMBAT' && notes.cutPlan?.has(id) ? 'COMBAT'
         : unit.piece.role === 'COMBAT' ? combatUnitMode(situation, unit, target, w)
         : unit.piece.role === 'ARTILLERY' ? artilleryUnitMode(context, situation, facts, unit, front, effort, artilleryEngaged, unitCoverage(unit), direct, unitFeeds(unit), notes, w, situation.turnsLeft > 0 || context.view.projection!.sequence.playerTurnIndex === 0)
         // An HQ with the army stays in Combat Mode to rebuild units (13.5a); one far behind moves up in Move Mode.
@@ -1639,6 +1714,14 @@ const movementStep = (context: BotDecisionContext, situation: Situation, facts: 
         : unit.piece.role === 'HQ' ? (front !== null && (hexesBetween(unit.hexId, front) <= w.hqCombatModeRadius
             // heuristic@79: on a railroad hex an HQ in Combat Mode is a station (13.8c); it stays there while the army is near.
             || (railheadHex(situation, unit.hexId) && hexesBetween(unit.hexId, front) <= w.hqRailheadReach)) ? 'COMBAT' : 'MOVE') : null;
+      // heuristic@95, zero regret: a combat unit about to move in Move Mode to a hex next to the enemy changes to Combat
+      // Mode when that mode reaches the same hex. Mode change is free (5.4); only Combat Mode units have a ZOC (4.4b) and
+      // the Combat side is the stronger one. A v94 census: 14 of 54 attacker moves that ended next to the enemy in Move Mode.
+      if (unit.piece.role === 'COMBAT' && (wanted ?? unit.piece.mode) === 'MOVE' && wantsToMove(unit)) {
+        const best = bestProjected(unit, 'MOVE', unit.piece.mode === 'MOVE' ? unit : { ...unit, piece: { ...unit.piece, mode: 'MOVE' } });
+        if (best !== null && situation.nearestEnemy(best.hexId).distance <= 1
+          && actions.projectedReach(id, unit.hexId, 'COMBAT').some(({ hexId }) => hexId === best.hexId)) wanted = 'COMBAT';
+      }
       if (wanted !== null && unit.piece.mode !== wanted
         && !(unit.piece.mode === 'DG' && unit.piece.currentFaceId === wanted.toLowerCase())) {
         const change = actions.candidates('CHANGE_MODE', id).find((action) => action.kind === 'CHANGE_MODE' && action.mode === wanted);
@@ -1657,21 +1740,11 @@ const movementStep = (context: BotDecisionContext, situation: Situation, facts: 
     let moves = actions.candidates('MOVE_PIECE', id, moveBudget);
     if (moves.length === 0 && !notes.fueled.has(id)) {
       notes.fueled.add(id);
-      // Artillery already deployed in Combat Mode on a safe, escorted, supplied firing hex covering the effort/engaged target
-      // does not need to burn fuel just to stand still.
-      const artilleryDeployedInPlace = unit.piece.role === 'ARTILLERY' && unit.piece.mode === 'COMBAT'
-        && enemyDistance >= 2 && enemyDistance <= artilleryRange
-        && (enemyDistance > w.artilleryEscortDistance || situation.friendlyAt(unit.hexId).some((other) => other.piece.id !== id && situation.isCombatUnit(other)))
-        && unitCoverage(unit).has(unit.hexId)
-        && ((effort !== null && hexesBetween(unit.hexId, effort.hexId) <= artilleryRange)
-          || (effort === null && artilleryEngaged.some((hexId) => hexesBetween(unit.hexId, hexId) <= artilleryRange)));
       // Combat units fuel to reach their target; HQs and moving artillery fuel only when their current face can actually move (MA > 0).
-      const wantsToMove = (unit.profile?.movement ?? 0) > 0 && (unit.piece.role === 'COMBAT'
-        ? (target !== undefined && hexesBetween(unit.hexId, target.hexId) > 0)
-        : !artilleryDeployedInPlace);
-      const fuel = wantsToMove ? [...actions.candidates('PAY_FUEL', id)].sort((left, right) => fuelRank(left) - fuelRank(right))
-        .find(action => preservesRations(context, action)) : undefined;
-      if (fuel && wantsToMove) return decision(fuel, `fuel to move (${fuel.kind === 'PAY_FUEL' ? fuel.method : ''})`, [{ term: 'fuel', value: 1 }]);
+      // heuristic@95: and only when, fueled, some move would score above staying. heuristic@1-94 paid first and then often
+      // stayed: in a v94 census 196 Single-Unit payments went unused, 121 of them by units already next to the enemy.
+      const fuel = wantsToMove(unit) && bestProjected(unit) !== null ? chooseFuel(unit) : undefined;
+      if (fuel) return decision(fuel, `fuel to move (${fuel.kind === 'PAY_FUEL' ? fuel.method : ''})`, [{ term: 'fuel', value: 1 }]);
     }
     notes.done.add(id);
     moves = actions.candidates('MOVE_PIECE', id, moveBudget);
@@ -1683,13 +1756,7 @@ const movementStep = (context: BotDecisionContext, situation: Situation, facts: 
         + `(fuel offers ${actions.candidates('PAY_FUEL', id).length})`);
       continue;
     }
-    // A combat unit's own trace applies 12.6f (the formation's common route) and 13.1d; others use the side's trace.
-    // heuristic@11: HQs and artillery too: an HQ's own throw does not supply itself (12.3b), and an HQ only supplies its
-    // own division (13.1d).
-    const reach = unit.piece.role === 'COMBAT' || unit.piece.role === 'HQ' || unit.piece.role === 'ARTILLERY' ? unitCoverage(unit) : coverage;
-    // An HQ's own throw does not feed itself (12.3b): it needs a dump that reaches it directly.
-    const feeds = unit.piece.role === 'COMBAT' || unit.piece.role === 'ARTILLERY' ? unitFeeds(unit) : unit.piece.role === 'HQ' ? context.actions.feedCoverage(id) : sideFeeds;
-    const opponentTurnRemains = situation.turnsLeft > 0 || context.view.projection!.sequence.playerTurnIndex === 0;
+    const { reach, feeds } = scoringInputs(unit);
     const stayTerms = scoreDestination(situation, unit, target, [unit.hexId], notes, reach, direct, front, w, feeds, opponentTurnRemains, effort, artilleryEngaged);
     const stay = sum(stayTerms);
     let best: { action: GameAction; terms: BotScoreTerm[] } | null = null;
@@ -1807,9 +1874,13 @@ const HEDGEHOG_LEVEL_TOKENS = 8;
 /**
  * heuristic@10: once every unit has moved, the ones that stayed dig in where the enemy is close (16.0b): held objectives
  * first, then other hexes next to the enemy, a crew in the hex before an engineer, while the dumps keep a reserve.
+ * heuristic@95: only while an enemy player turn follows, where the enemy can reach the hex in strength (hedgehogThreatRatio)
+ * and the SP that reach the hex keep hedgehogLocalReserve.
  */
 const hedgehogStep = (context: BotDecisionContext, situation: Situation, w: HeuristicWeights): BotDecision | null => {
   if (!context.actions.families().includes('BUILD_HEDGEHOG')) return null;
+  // heuristic@95: a hedgehog only aids defense (16.0d): none when no enemy player turn follows.
+  if (!situation.opponentTurnRemains) return null;
   const dug = (context.memory.notes.get(DUG_HEXES) as Set<HexId> | undefined) ?? new Set<HexId>();
   context.memory.notes.set(DUG_HEXES, dug);
   const tokens = situation.own.reduce((total, { piece }) => total + (piece.role === 'DUMP' ? piece.resourceQuantity ?? 0 : 0), 0);
@@ -1827,6 +1898,14 @@ const hedgehogStep = (context: BotDecisionContext, situation: Situation, w: Heur
     const objective = situation.objectives.find(({ hexId, controllerId }) => hexId === action.hexId && controllerId === situation.playerId);
     const wanted = objective ? w.hedgehogObjectiveLevel : distance <= 1 ? w.hedgehogFrontLevel : 0;
     if (levelAt(action.hexId) >= wanted) continue;
+    // heuristic@95: only where an attack is a real prospect, the enemy strength that can reach the hex at least
+    // hedgehogThreatRatio times the strength in it. In a v94 census of 178 bot-built Levels, the 8 the enemy attacked in
+    // its next turn were all at a ratio of 2 or more and none of the 126 below; the attacker spent 76T a game on hedgehogs.
+    const defense = situation.friendlyAt(action.hexId).filter((unit) => situation.isCombatUnit(unit)).reduce((total, unit) => total + (unit.profile?.strength ?? 0), 0);
+    if (situation.threatAt(action.hexId) < w.hedgehogThreatRatio * Math.max(1, defense)) continue;
+    // heuristic@95: the 2 SP come from dumps that reach the hex (12.9): those must keep a reserve for the front, not the map's total.
+    const local = context.actions.feedCoverage().filter(({ hexIds }) => hexIds.includes(action.hexId)).reduce((total, { tokens }) => total + tokens, 0);
+    if (local - HEDGEHOG_LEVEL_TOKENS < w.hedgehogLocalReserve) continue;
     if (!preservesRations(context, action)) continue;
     const score = (objective ? 10 * objective.points : 0) + situation.threatAt(action.hexId) + (action.engineerId === null ? 1 : 0);
     if (!best || score > best.score) best = { action, score, hexId: action.hexId, wanted };
@@ -1839,6 +1918,9 @@ const hedgehogStep = (context: BotDecisionContext, situation: Situation, w: Heur
 const fuelRank = (action: GameAction): number => action.kind !== 'PAY_FUEL' ? 9 : action.method === 'FORMATION' ? 0 : action.method === 'HQ' ? 1 : 2;
 
 // ─── Combat and barrage ────────────────────────────────────────────────────────────────────────
+
+/** 12.10e: Tokens to recover one unit's internal stocks from Low in the Supply Phase (twice that from Exhausted). */
+const INTERNAL_RECOVERY_TOKENS = 2;
 
 /** The declared combat with the best expected value on the printed table, if any clears the threshold. */
 const bestCombat = (context: BotDecisionContext, situation: Situation, facts: BotGameFacts, w: HeuristicWeights,
@@ -1873,6 +1955,10 @@ const bestCombat = (context: BotDecisionContext, situation: Situation, facts: Bo
       { term: 'attacker-steps', value: -(forecast.attackerLosses * w.attackerLoss + forecast.attackerOptions * w.attackerOption) },
       { term: 'supply', value: -forecast.supplyTokens * w.combatSupply },
     ];
+    // heuristic@95: combat supply from internal stocks (12.10) is paid later: recovering a Low unit costs 2T in the Supply
+    // Phase (12.10e). heuristic@1-94 counted such attackers as free.
+    const internal = Number(combatFacts.find((entry) => entry.key === 'combat.attackerInternalCount')?.value ?? 0);
+    if (internal > 0) terms.push({ term: 'internal-stocks', value: -internal * INTERNAL_RECOVERY_TOKENS * w.combatSupply });
     const effortTarget = effort?.hexId === action.targetHexId;
     if (objective && objective.controllerId !== situation.playerId) {
       terms.push({ term: 'objective', value: vacate * contestedVp(objective) * w.objectiveTaken * (effortTarget ? w.assaultObjective : 1) });
@@ -2321,7 +2407,7 @@ export const createHeuristicPolicy = (facts: BotGameFacts, options: HeuristicPol
   const choose = decide(facts, options.weights ?? DEFAULT_HEURISTIC_WEIGHTS);
   return {
     id: 'heuristic',
-    version: options.label === undefined ? '94' : `94+${options.label}`,
+    version: options.label === undefined ? '95' : `95+${options.label}`,
     decide: (context) => {
       const sink = options.debug;
       debug = sink ? (line) => sink(`${context.memory.stepKey} ${String(context.playerId).split(':').at(-1)} ${line}`) : null;

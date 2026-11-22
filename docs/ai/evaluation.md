@@ -39,6 +39,7 @@
 | `scripts/ai-theater-capture-extract.mjs`、`scripts/ai-theater-capture-model.py` | 戰區補給配置的奪點機率：抽取每個被攻擊目標與回合的最強實際攻擊及回合結束持有者，依地圖種子分組十折比較候選模型並凍結（[戰區補給配置](theater-supply-plan.md)） |
 | `scripts/ai-theater-allocation-check.mjs` | 戰區補給配置的配置搜尋核對：在每個玩家回合的 Movement 開始執行 `allocate`（`scripts/ai-theater-allocation.mjs`），並以最多 K 個單位的子問題與窮舉最佳解比較（[戰區補給配置](theater-supply-plan.md)） |
 | `scripts/ai-theater-validate.py` | 戰區補給配置的預測驗證：讀 `ai-position-record.mjs --theater` 的列，比較潛力對終局 margin（在 M2 之上）與本回合奪點（對可達欄位與可支付風險）的預測增益，地圖種子重抽區間（[戰區補給配置](theater-supply-plan.md)） |
+| `scripts/ai-policy-census.mjs` | 依策略版本與角色分組（由 trace 判斷）的每局 SP 用途（燃料、戰鬥補給、刺蝟陣地、斷補進食、內部存量恢復、砲擊、重建）與浪費動作：可避免的燃料、超疊消滅、Combat Mode 也到得了的 Move Mode 貼敵、動用內部存量的攻擊、刺蝟陣地與其後被攻擊的級數 |
 | `scripts/ai-paired-measures.mjs` | 交換座位成對的 ai-match：候選策略減對手的 VP、Kill − Loss、Supply，每對平均、95% t 區間與正／零／負對數 |
 | `scripts/ai-theater-realized.mjs` | 讀 `ai-position-record.mjs --theater` 的列：攻方依策略與 Game Turn 1～3／4～8 的潛力、Combat 入口實現量、比例與取得目標 VP，並以交換座位成對比較取得的目標 VP（[戰區補給配置](theater-supply-plan.md#策略上層)） |
 | `scripts/ai-theater-delay.mjs` | 戰區補給配置策略上層的下回合折扣：重播存檔，在攻方每個 Game Turn 的第一個 Movement 決策處記錄有守軍的未持有目標，比較下一回合同一時點的守軍估計戰力，依 Game Turn 報告沒有增加的比例與地圖種子重抽區間（[戰區補給配置](theater-supply-plan.md#策略上層)） |
@@ -183,7 +184,9 @@ SP 每 segment 7.4–9.8 SP（地圖上 SP 的 29–36%）。
 
 ### 目前結果
 
-標準策略 `heuristic@94` 是 `heuristic@93` 加上 Tier 2／Tier 3 修正（HQ 12.3b 直接補給、theater 配置的 STRAT 兩步到達與傾倒量耦合、`chooseRebuild` 實際戰力增益、`ADVANCE_HEX` 10 RE 堆疊上限、`OVERSTACK_ELIMINATION` 整單位價值、`queryHqThrow`／`plannedAttack`／`COMBINE_TRANSPORT`／`COLLAPSE_EXTENDER` 等規則查詢修正），[內容](heuristic-policy.md)；由使用者決定升級（2026-11-20：「完成剩餘工作」）。對凍結 `heuristic@93` 的 40 局配對結果為小幅正向／中性（VP +0.25 ± 0.26、攻擊戰 +0.70 ± 0.47［2 勝 8 平 0 負］，Kill − Loss +1.45 ± 1.26［K/D 1.07，攻擊戰 +3.30 ± 2.17］，Supply −0.25 ± 0.36，[證據](../quality/evidence/ai-v94-tier23-2026-11-20/README.md)），不主張強度提升。前一版 `heuristic@93` 的內容與結果：標準策略 `heuristic@93` 是 `heuristic@92` 加上 7 項 Tier 1 高頻缺陷修正與 5 項 BARRAGE／戰鬥候選效能與正確性修正，[內容](heuristic-policy.md#戰鬥與砲擊)；由使用者決定直接升級（2026-11-20，未另跑 80 局獨立批，見[決策](#決策)）：
+標準策略 `heuristic@95` 是 `heuristic@94` 加上錯誤動作統計找到的五項修正（撤退避開超疊、燃料只為會移動的單位付並依受益單位計價、零後悔 Combat Mode、刺蝟陣地只在實際威脅下建、攻擊評分計入內部存量的恢復成本），[內容](heuristic-policy.md)。對凍結 `heuristic@94` 的 40 局開發批：VP +1.15 ± 0.81（t = +1.42；攻擊戰 +1.80 ± 1.20、遭遇戰 +0.50 ± 1.11）、Kill − Loss +2.12 ± 1.43（攻擊戰 +4.15 ± 1.45）、Supply −0.05 ± 0.43；攻方每局燃料 201T → 134T、刺蝟陣地 74T → 19T、超疊消滅的單位 0.7 → 0（[證據](../quality/evidence/ai-v95-census-fixes-2026-11-20/README.md)）；由使用者決定升級（2026-11-22：「promote, commit and push」），未另跑獨立批，見[決策](#決策)。
+
+前一版 `heuristic@94` 是 `heuristic@93` 加上 Tier 2／Tier 3 修正（HQ 12.3b 直接補給、theater 配置的 STRAT 兩步到達與傾倒量耦合、`chooseRebuild` 實際戰力增益、`ADVANCE_HEX` 10 RE 堆疊上限、`OVERSTACK_ELIMINATION` 整單位價值、`queryHqThrow`／`plannedAttack`／`COMBINE_TRANSPORT`／`COLLAPSE_EXTENDER` 等規則查詢修正），[內容](heuristic-policy.md)；由使用者決定升級（2026-11-20：「完成剩餘工作」）。對凍結 `heuristic@93` 的 40 局配對結果為小幅正向／中性（VP +0.25 ± 0.26、攻擊戰 +0.70 ± 0.47［2 勝 8 平 0 負］，Kill − Loss +1.45 ± 1.26［K/D 1.07，攻擊戰 +3.30 ± 2.17］，Supply −0.25 ± 0.36，[證據](../quality/evidence/ai-v94-tier23-2026-11-20/README.md)），不主張強度提升。前一版 `heuristic@93` 的內容與結果：標準策略 `heuristic@93` 是 `heuristic@92` 加上 7 項 Tier 1 高頻缺陷修正與 5 項 BARRAGE／戰鬥候選效能與正確性修正，[內容](heuristic-policy.md#戰鬥與砲擊)；由使用者決定直接升級（2026-11-20，未另跑 80 局獨立批，見[決策](#決策)）：
 
 | 量測 | 結果（相對凍結 `heuristic@92`） |
 |---|---|
@@ -327,6 +330,7 @@ heuristic@1（東歐風格 80%）。
 
 - 以 VP 為第一判準（使用者決定），勝率與 Kill／Loss 不能抵銷 VP 或正確性的問題。
 - 驗收條件在實作與開跑前登記，失敗的批次完整保留，不事後新增或放寬門檻；例外只由使用者決定並寫明原因。目前有十四次：
+  - `heuristic@95` 不另跑 80 局獨立批，以 40 局配對開發批（VP +1.15 ± 0.81、t = +1.42）、行為統計與補給／前進稽核 0 違例直接升級為標準（使用者決定，2026-11-22：「promote, commit and push」）。內容是 v94 錯誤動作統計的五項修正：撤退避開超疊（規則查詢 `stacking.retreatOverstackedHexes`，必要時 `split`）、燃料只為會移動的單位付並依受益單位計價（`fuelPreview`）、零後悔 Combat Mode、刺蝟陣地只在之後還有敵方回合、威脅 ≥ 2 倍格內戰力且前線 SP 足夠時建、攻擊評分計入內部存量恢復成本（[證據](../quality/evidence/ai-v95-census-fixes-2026-11-20/README.md)）。其中刺蝟陣地與內部存量兩項是取捨，不是單純的錯誤：前者在遭遇戰中「建好後被攻擊」的級數由每局 0.45 降為 0.2（樣本小），後者讓部分靠內部存量的攻擊不再發動。
   - `heuristic@93` 不另跑 80 局獨立批，以 40 局配對對戰、缺陷歸零統計與 BARRAGE 延遲基準直接升級為標準（使用者決定，2026-11-20：「先promote目前的fix」）。內容包含 7 項 Tier 1 高頻缺陷修正（戰鬥模式 `MA=0` HQ 不再付燃料、`DEFENDER_TERRAIN` 改比 Combat Table 欄位、`STRAT` 接近敵軍主動切回 `MOVE`、`OPTION_SPLIT` 守點前確認存活步數、`pickupFor`/`seaStep` 落實 12.2a、孤立駐軍專用救援卡車、`RESOLVING` 期間停止重複扣除戰鬥補給）及 5 項 BARRAGE／戰鬥候選修正（消除 `reserveInto` cache 失效、單目標 `barrageFollowUp` 將最慢決策由 11.3 秒降至 42–179 ms、過濾無資格鄰接單位、10.0c `[1/2]` 與離圖機場預覽）。40 局對凍結 `heuristic@92`：VP +1.10 ± 0.90（攻擊戰 +1.30、遭遇戰 +0.90）、Kill − Loss +1.93 ± 1.72、Supply +0.28 ± 0.35，候選補給與前進稽核皆 0 違例（[證據](../quality/evidence/ai-v93-tier1-barrage-2026-11-20/README.md)）。這不改變升級流程：後續候選仍須跑獨立批。
   - `heuristic@92` 不另跑 80 局獨立批，以 40 局配對對戰與 72 局消融證據直接升級為標準（使用者決定，2026-11-19：「Promote arty-v3」）。內容包含 10 項結構性缺陷修正、期望值地面砲擊（`barrageGroupsByCost: 1`＋`barrageCombatGain`）與零後悔砲兵 Combat／Move 模式控制（`artilleryUnitMode`）：對凍結 `heuristic@91` 四格 VP 全正（總 VP +1.45 ± 0.99、攻擊戰 +2.40 ± 1.10 [+0.10, +4.70]、遭遇戰 +0.50 ± 1.66），Kill − Loss +4.55 ± 2.02 [+0.30, +8.80]（K/D 1.23 對 0.81），Supply +0.03 ± 0.28，40 局補給與前進稽核皆 0 違例（[證據](../quality/evidence/ai-v92-bugfix-artillery-2026-11-19/README.md)）。這不改變升級流程：後續候選仍須跑獨立批。
   - 攻方運補 gate 刪除卡車載量一項（理由見[攻方運補 gate](#攻方運補-gate)）。
@@ -374,7 +378,7 @@ heuristic@1（東歐風格 80%）。
 ## 已知缺口
 
 - `heuristic@86` 未通過兩個攻方補給 gate（例外升級），東歐攻擊戰的效果沒有量測。
-- WBS B5-7（人工檢視三局完整 trace）最後在 heuristic@1 做過；B5-1～B5-6 最後以 heuristic@90 重測，現行標準 heuristic@94 尚未重測。
+- WBS B5-7（人工檢視三局完整 trace）最後在 heuristic@1 做過；B5-1～B5-6 最後以 heuristic@90 重測，現行標準 heuristic@95 尚未重測。
 - WBS B2 的 100 局、大地圖 20 局、開啟空軍 20 局批次未完成。
 - 升級流程只用兩種地圖與兩種交戰，沒有 `ALLIED_ATTACKS`、海域、空軍或其他尺寸。
 

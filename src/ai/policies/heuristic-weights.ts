@@ -166,11 +166,15 @@ export interface HeuristicWeights {
    * Hedgehogs (heuristic@10, 16.0): after moving, units that stayed dig in (2 SP a Level) where the enemy is within
    * `hedgehogThreatRadius` hexes: held objectives up to `hedgehogObjectiveLevel`, other hexes next to the enemy up to
    * `hedgehogFrontLevel`, only while the side's dumps keep `hedgehogSupplyReserve` Tokens after paying.
+   * heuristic@95: and only while an enemy player turn follows, where the enemy strength that can reach the hex is at least
+   * `hedgehogThreatRatio` times the strength in it, and while the SP that reach the hex keep `hedgehogLocalReserve` Tokens.
    */
   readonly hedgehogThreatRadius: number;
   readonly hedgehogObjectiveLevel: number;
   readonly hedgehogFrontLevel: number;
   readonly hedgehogSupplyReserve: number;
+  readonly hedgehogThreatRatio: number;
+  readonly hedgehogLocalReserve: number;
 }
 
 export const DEFAULT_HEURISTIC_WEIGHTS: HeuristicWeights = Object.freeze({
@@ -187,7 +191,7 @@ export const DEFAULT_HEURISTIC_WEIGHTS: HeuristicWeights = Object.freeze({
   attackThreshold: 4, overrunThresholdFactor: 2, defenderLoss: 10, defenderOption: 5, attackerLoss: 10, attackerOption: 3,
   combatSupply: 1.5, objectiveTaken: 25, vacateOptionShare: 0.7, protectObjective: 8, disorganize: 4, minimumOdds: 1,
   barrageThreshold: 2, barrageGroupsByCost: 1, barrageDisruptBeforeAttack: 10, barrageDisrupt: 4, barrageSteps: 10, barrageSupply: 1.2, barrageNearObjective: 2,
-  hedgehogThreatRadius: 3, hedgehogObjectiveLevel: 3, hedgehogFrontLevel: 1, hedgehogSupplyReserve: 40,
+  hedgehogThreatRadius: 3, hedgehogObjectiveLevel: 3, hedgehogFrontLevel: 1, hedgehogSupplyReserve: 40, hedgehogThreatRatio: 2, hedgehogLocalReserve: 8,
 });
 
 /** Weights that count hexes or units: mutations keep them whole numbers of at least 1. */

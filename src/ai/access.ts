@@ -1,6 +1,6 @@
 import type { HexId, PieceId } from '../core/index.js';
 import type { GameSession, SeatId } from '../gameplay/index.js';
-import type { CandidateResult, ExtenderSite, FeedSource, GameAction, HqThrow, PlannedAttack, ReachableHex, TraceCoverage } from '../rules/index.js';
+import type { CandidateResult, ExtenderSite, FeedSource, FuelPreview, GameAction, HqThrow, PlannedAttack, ReachableHex, TraceCoverage } from '../rules/index.js';
 import type { BotActionAccess } from './model.js';
 import type { BotQueryObserver } from './observation.js';
 
@@ -20,6 +20,7 @@ export const createBotActionAccess = (session: GameSession, seatId: SeatId, obse
   const throwCache = new Map<string, HqThrow>();
   const arrivalCache = new Map<string, readonly HexId[]>();
   const cutCache = new Map<string, readonly PieceId[]>();
+  const fuelCache = new Map<PieceId, readonly FuelPreview[]>();
   const extenderCache = new Map<string, ExtenderSite>();
   return {
     families: () => families ??= session.getActionFamilies(seatId).filter(({ enabled }) => enabled).map(({ kind }) => kind),
@@ -119,6 +120,14 @@ export const createBotActionAccess = (session: GameSession, seatId: SeatId, obse
         attackCache.set(key, planned);
       }
       return planned;
+    },
+    fuelPreview: (pieceId) => {
+      let preview = fuelCache.get(pieceId);
+      if (preview === undefined) {
+        preview = session.getFuelPreview(seatId, pieceId).value ?? [];
+        fuelCache.set(pieceId, preview);
+      }
+      return preview;
     },
   };
 };
