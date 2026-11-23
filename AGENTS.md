@@ -43,3 +43,14 @@ Documents describe the current product, not the history of the work. Git history
 - Visual acceptance still requires screenshots: produce them in `artifacts/`, review them, and write what they show into the text record. Do not commit them.
 - When code and a document disagree, the document is wrong: fix it before continuing. Delete obsolete documents or sections instead of leaving the first draft in place.
 - The delivery-status rule's "preserve the evidence trail" is satisfied by git history and `docs/quality/evidence/`; it does not require keeping disproven text in a topic document. When a claim is disproven, rewrite the status in place and state the evidence that disproved it.
+
+## Commit message rule
+
+Because topic documents stay current-state only, git history is the repository's change log. Every non-trivial commit (anything beyond a single-line typo or formatting fix) must include a structured body — never a bare one-line subject:
+
+- **Subject (≤ 72 chars)**: imperative summary naming the change and key scope.
+- **Why / how found**: what observation, replay census, audit, bug report, or failing gate motivated the change (include seed ranges or fixtures when applicable).
+- **What changed (and what was rejected)**: concise bullet list of each concrete code/behavior/doc change, referencing relevant OCS rules and files. When related candidate fixes or experiments were tested and rejected in the same cycle, summarize them and why they were dropped.
+- **Verification & decision**: exact checks run (`npm run check` test counts, paired match seeds and VP / Kill-Loss / Supply numbers, supply/advance audit violation counts, or UI verification boundary), path to any `docs/quality/evidence/<run>/` record, and any user-approved promotion or scope exception.
+
+Use `git commit -F` (or multiple `-m` paragraphs) so multi-paragraph bodies are never omitted on feature, bugfix, or policy-promotion commits.
