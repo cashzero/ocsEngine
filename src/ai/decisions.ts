@@ -231,7 +231,7 @@ export const respondToDecision = (context: BotDecisionContext, situation: Situat
       // objectives left empty by advancing their garrison, then walked into). Into an enemy objective, a garrison
       // advances only when no other attacker can.
       const byId = new Map(situation.own.map((unit) => [String(unit.piece.id), unit]));
-      const holdsObjective = (unit: OwnUnit | undefined) => unit !== undefined
+      const holdsObjective = (unit: OwnUnit | undefined) => situation.opponentTurnRemains && unit !== undefined
         && situation.objectives.some(({ hexId, controllerId }) => hexId === unit.hexId && controllerId === context.playerId)
         && situation.friendlyAt(unit.hexId).filter((other) => situation.isCombatUnit(other)).length <= 1;
       const presentRe = targetHex === undefined ? 0
@@ -259,7 +259,7 @@ export const respondToDecision = (context: BotDecisionContext, situation: Situat
           }
         }
       }
-      const supplied = free.filter(({ option }) => {
+      const isSuppliedAdvance = ({ option }: { option: Option }): boolean => {
         const action = actions.find(a => a.kind === 'RESPOND_DECISION' && a.choiceId === option.id);
         if (!action) return false;
         const explanation = context.actions.explain(action).explanation;
@@ -270,7 +270,16 @@ export const respondToDecision = (context: BotDecisionContext, situation: Situat
         const unfunded = advanceUnfunded > 0 && objective && situation.attack && !situation.defending;
         return explanation.allowed && (situation.turnsLeft <= 0 || unfunded || value('supply.advanceFunded') === true) && value('supply.advanceFeedLost') === 0
           && (value('supply.advanceTraceLost') === 0 || value('supply.advanceMoverHasTrace') === false && value('supply.advanceTraceLost') === 1);
-      });
+      };
+      let supplied = free.filter(isSuppliedAdvance);
+      // Into an enemy objective, if no non-garrison attacker can advance, allow a lone garrison on a strictly lower-VP
+      // objective to trade up for the higher-VP objective.
+      if (objective && supplied.length === 0 && targetHex !== undefined) {
+        const targetVp = situation.objectives.find(({ hexId }) => hexId === targetHex)?.points ?? 0;
+        supplied = advancers.filter(({ unit }) => holdsObjective(unit) && unit !== undefined
+          && (situation.objectives.find(({ hexId }) => hexId === unit.hexId)?.points ?? 0) < targetVp)
+          .filter(isSuppliedAdvance);
+      }
       // The first defender of a newly captured VP must survive the opponent's answer.
       // Prefer strength here rather than the arbitrary order of attacker IDs.
       if (objective) supplied.sort((a, b) => (b.unit?.profile?.strength ?? 0) - (a.unit?.profile?.strength ?? 0)

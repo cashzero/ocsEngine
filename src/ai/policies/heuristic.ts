@@ -154,7 +154,7 @@ const theaterEfforts = (context: BotDecisionContext, situation: Situation, facts
     .sort((left, right) => nearestRelief(left.hexId) - nearestRelief(right.hexId) || String(left.piece.id).localeCompare(String(right.piece.id)))
     .slice(0, reliefHexes.length).map(({ piece }) => piece.id);
   const plan = allocateTheater(situation, context.actions, new Set([...garrisons, ...reserved, ...forExtender]), (piece) => knowledge.profile(piece)?.actionRating ?? 0, discount,
-    (unit, hexId, defended) => combatUnitMode(situation, unit, { hexId, purpose: defended ? 'ASSAULT' : 'CAPTURE' }, w),
+    (unit, hexId, defended) => combatUnitMode(situation, facts, unit, { hexId, purpose: defended ? 'ASSAULT' : 'CAPTURE' }, w),
     (truck) => truckCapacityTokens(facts, truck), w.hqBridge > 0,
     // exploitationFixedLogistics: trucks and HQs do not move in the Exploitation Phase (11.0a), so nothing they would bring counts.
     !(w.exploitationFixedLogistics > 0 && context.view.projection?.sequence.phase !== 'MOVEMENT'),
@@ -268,19 +268,34 @@ const artilleryUnitMode = (
   return combatBest.score >= moveBest.score - 2 ? 'COMBAT' : 'MOVE';
 };
 
+/** Printed Movement Allowance (in whole MP) of `unit` on its Move face (5.4). */
+const moveFaceMa = (facts: BotGameFacts, unit: OwnUnit): number => {
+  const definition = knowledgeOf(facts).definition(unit.piece);
+  const face = definition?.faces.find(({ id }) => id === 'move') ?? definition?.faces[0];
+  const full = face?.steps.reduce((best, step) => step.remainingSteps > best.remainingSteps ? step : best);
+  const step = unit.piece.remainingSteps === null ? full : face?.steps.find(({ remainingSteps }) => remainingSteps === unit.piece.remainingSteps) ?? full;
+  return Number(step?.movementPointTicks ?? 0) / 4;
+};
+
 /** The mode a combat unit takes as it begins to move (5.4): Combat near the enemy or its assault, Strat far behind. */
-const combatUnitMode = (situation: Situation, unit: OwnUnit, target: Target | undefined, w: HeuristicWeights): OcsMode | null => {
+const combatUnitMode = (situation: Situation, facts: BotGameFacts, unit: OwnUnit, target: Target | undefined, w: HeuristicWeights): OcsMode | null => {
   const enemyDistance = situation.nearestEnemy(unit.hexId).distance;
   const assaultClose = target?.purpose === 'ASSAULT' && hexesBetween(unit.hexId, target.hexId) <= w.combatModeDistance + 1;
   const blockedCapture = target?.purpose === 'CAPTURE' && situation.enemy.get(target.hexId)?.hasCombatUnit
     && hexesBetween(unit.hexId, target.hexId) <= w.combatModeDistance;
   if (enemyDistance <= w.combatModeDistance || assaultClose || blockedCapture) return 'COMBAT';
+  const motorized = needsFuelOnFace(facts, unit, 'move');
+  const moveMa = moveFaceMa(facts, unit);
+  const targetDist = target ? hexesBetween(unit.hexId, target.hexId) : 0;
+  // Motorized/tracked units in Move Mode already cover ~1.5-2x MA along roads (15-25 hexes) with full defense strength;
+  // entering Strat Mode within that range adds no useful reach while dropping defense to 0 (5.8b).
+  const motorizedMoveSuffices = motorized && moveMa > 0 && (enemyDistance <= moveMa * 2 || targetDist <= moveMa * 1.5);
   if ((unit.profile?.movement ?? 0) > 0 && enemyDistance >= w.stratModeEnemyDistance && target
-    && hexesBetween(unit.hexId, target.hexId) >= w.stratModeTargetDistance) return 'STRAT';
+    && targetDist >= w.stratModeTargetDistance) return motorizedMoveSuffices ? 'MOVE' : 'STRAT';
   // Leave Strat Mode once closing on the enemy or target so the -60 strat-near-enemy penalty (<= 3)
   // cannot deadlock the unit at distance 4 with 0 combat strength and no ZOC.
   if (unit.piece.mode === 'STRAT' && (enemyDistance <= w.stratSafeDistance + 2
-    || !target || hexesBetween(unit.hexId, target.hexId) < w.stratModeTargetDistance)) return 'MOVE';
+    || !target || targetDist < w.stratModeTargetDistance || motorizedMoveSuffices)) return 'MOVE';
   return null;
 };
 
@@ -661,8 +676,10 @@ const scoreDestination = (
     .reduce((total, other) => total + reOf(other), 0);
   if (presentRe + reOf(unit) > STACKING_LIMIT_RE) add('overstack', -1000);
   if (unit.piece.role === 'COMBAT') {
-    // Strat Mode units defend badly and lose their ZOC: keep them well away from the enemy (5.8).
-    if (unit.piece.mode === 'STRAT' && situation.nearestEnemy(destination).distance <= w.stratSafeDistance) add('strat-near-enemy', -w.stratNearEnemy);
+    // Strat Mode units defend at 0 strength and lose their ZOC: keep them away from the enemy (5.8b).
+    if (unit.piece.mode === 'STRAT' && opponentTurnRemains && situation.nearestEnemy(destination).distance <= w.stratSafeDistance) {
+      add('strat-near-enemy', -w.stratNearEnemy);
+    }
     // approachAttack (error list E6): a unit of no theater group whose target is a defended hex closes in beside it this step
     // without the crowding and exposure penalties that held such units two or three hexes short. The attacker of an attack
     // engagement only: in meeting engagements it lowered VP on the Western maps and raised it on the Eastern ones (S4.8),
@@ -694,7 +711,8 @@ const scoreDestination = (
     if (adjacentEnemy && !assaulting) {
       const enemy = situation.nearestEnemy(destination).stack!;
       // Close in only where an attack has a chance; otherwise keep a hex away.
-      add('contact', (strength + support) >= enemy.strength * w.contactRatio && unit.piece.mode === 'COMBAT' ? w.contactGood : -w.contactBad);
+      add('contact', (strength + support) >= enemy.strength * w.contactRatio && unit.piece.mode === 'COMBAT'
+        ? w.contactGood : -w.contactBad);
     }
     if (!approaching) add('exposure', -Math.max(0, threat - (strength + support) * w.exposureSupport));
     // Out of trace supply a unit must eat SP or suffer attrition (12.8): stay inside, except to grab VP at the end.
@@ -732,7 +750,7 @@ const scoreDestination = (
     // Fire where the army fights, not at whatever enemy is nearest somewhere else on the map.
     if (front) add('with-army', -Math.max(0, hexesBetween(destination, front) - range - 1) * w.artilleryWithArmy);
     if (distance <= 1) add('artillery-exposed', -w.artilleryExposed);
-    // Artillery defends poorly: near the enemy it stands with combat units, never alone in front of them.
+    // Artillery defends poorly (13.4b: 1 strength): close to the enemy it must stand with friendly combat units.
     const escorted = situation.friendlyAt(destination).some((other) => other.piece.id !== unit.piece.id && situation.isCombatUnit(other));
     if (!escorted && distance <= w.artilleryEscortDistance) add('artillery-unescorted', -w.artilleryUnescorted);
     if (escorted && distance >= 2 && distance <= range) {
@@ -742,6 +760,23 @@ const scoreDestination = (
     add('exposure', -threat * w.artilleryExposure);
     // heuristic@11: artillery is a combat unit for Attrition too (12.8); replays showed it the most starved role.
     if (coverage && !coverage.has(destination)) add('out-of-supply', feedSourceFor(notes, feeds, unit, destination) !== null ? -w.outOfSupplyFed : -w.outOfSupply);
+  } else if (unit.piece.role === 'REPLACEMENT') {
+    // 13.5a: Repls rebuild within 2 hexes of a Combat-Mode HQ and outside enemy ZOC. Move arrivals toward the nearest safe HQ.
+    const hqs = situation.own.filter((other) => other.piece.role === 'HQ');
+    const targetHq = [...hqs].sort((left, right) =>
+      Number(right.piece.mode === 'COMBAT') - Number(left.piece.mode === 'COMBAT')
+      || Number(situation.nearestEnemy(right.hexId).distance >= 3) - Number(situation.nearestEnemy(left.hexId).distance >= 3)
+      || hexesBetween(path[0]!, left.hexId) - hexesBetween(path[0]!, right.hexId)
+      || String(left.piece.id).localeCompare(String(right.piece.id)))[0];
+    if (targetHq) {
+      const distBefore = hexesBetween(path[0]!, targetHq.hexId);
+      const distAfter = hexesBetween(destination, targetHq.hexId);
+      add('repl-toward-hq', (distBefore - distAfter) * 10);
+      if (distAfter <= 2 && !adjacentEnemy) add('repl-rebuild-range', targetHq.piece.mode === 'COMBAT' ? 40 : 30);
+    }
+    if (coverage && !coverage.has(destination)) add('out-of-supply', -w.outOfSupply);
+    add('exposure', -threat * w.rearExposure);
+    if (adjacentEnemy) add('rear-exposed', -w.rearExposed);
   } else {
     add('exposure', -threat * w.rearExposure);
     if (adjacentEnemy) add('rear-exposed', -w.rearExposed);
@@ -867,14 +902,16 @@ const DELIVERED_RADIUS = 3;
  * arrive; replays of heuristic@11 with Rail Cap showed every empty truck heading for the fullest dump at the map edge.
  * Emergency garrison stocks (1T at isolated objectives) are left alone, and so are SP unloaded this step (12.2a).
  */
-const pickupFor = (situation: Situation, notes: StepNotes, truck: OwnUnit, front: HexId | null, reliefRun: boolean, deliverable: (hexId: HexId) => boolean, capacityTokens = TRUCK_LOAD_TOKENS): TruckLeg => {
+const pickupFor = (situation: Situation, notes: StepNotes, truck: OwnUnit, front: HexId | null, reliefRun: boolean, deliverable: (hexId: HexId) => boolean, capacityTokens = TRUCK_LOAD_TOKENS, traced?: ReadonlySet<string>): TruckLeg => {
   const { claims } = notes;
   const capacity = Math.max(4, capacityTokens);
   const objectives = new Set(situation.objectives.map(({ hexId }) => hexId));
+  const protectedObjective = (hexId: HexId) => objectives.has(hexId)
+    && (!traced?.has(String(hexId)) || situation.nearestEnemy(hexId).distance < PICKUP_SAFE_DISTANCE);
   const left = (hexId: HexId, tokens: number): number =>
     tokens - (notes.railedTo?.get(hexId) ?? 0) - (claims.tokens.get(hexId) ?? 0);
   const dumps = situation.own.filter(({ piece, hexId }) => piece.role === 'DUMP' && (piece.resourceQuantity ?? 0) > 0
-    && !String(piece.id).includes('-stock-') && !objectives.has(hexId) && !claims.unloaded.has(hexId) && (reliefRun || deliverable(hexId))
+    && !String(piece.id).includes('-stock-') && !protectedObjective(hexId) && !claims.unloaded.has(hexId) && (reliefRun || deliverable(hexId))
     && (reliefRun || front === null || hexesBetween(hexId, front) > DELIVERED_RADIUS)
     // Only the rear: SP near the enemy feed the units beside them (a relief run's load, a cut-off group's stock).
     && situation.nearestEnemy(hexId).distance >= (reliefRun ? 2 : PICKUP_SAFE_DISTANCE));
@@ -1010,9 +1047,12 @@ const truckStep = (context: BotDecisionContext, situation: Situation, facts: Bot
   const deliverable = (hexId: HexId) => center !== null && drops.some((drop) => hexesBetween(drop, center) < hexesBetween(hexId, center));
   const moves = () => new Map(actions.candidates('MOVE_PIECE', id, TRUCK_MOVE_BUDGET).map((move) => [destinationOf(move)!, move]));
 
+  const sideTraced = new Set(actions.traceCoverage().hexIds.map(String));
+  const isProtectedObjective = (hexId: HexId) => situation.objectives.some(({ hexId: obj }) => obj === hexId)
+    && (!sideTraced.has(String(hexId)) || situation.nearestEnemy(hexId).distance < PICKUP_SAFE_DISTANCE);
   /** The fullest legal load from the dumps in this hex, if this hex is a place to load (heuristic@12). */
   const loadHere = (rescue: boolean): GameAction | undefined => {
-    if (situation.objectives.some(({ hexId }) => hexId === unit.hexId) || notes.claims.unloaded.has(unit.hexId)
+    if (isProtectedObjective(unit.hexId) || notes.claims.unloaded.has(unit.hexId)
       || situation.nearestEnemy(unit.hexId).distance < (rescue ? 2 : PICKUP_SAFE_DISTANCE)
       || (!rescue && (center === null || !deliverable(unit.hexId) || hexesBetween(unit.hexId, center) <= DELIVERED_RADIUS))) return undefined;
     const fullest = [...actions.candidates('LOAD_SUPPLY', id)]
@@ -1031,10 +1071,9 @@ const truckStep = (context: BotDecisionContext, situation: Situation, facts: Bot
     const ma = (unit.profile?.movement ?? 45) * 4;
     const from = new Map(actions.movementRange(id).map(({ hexId, costTicks }) => [hexId, costTicks]));
     from.set(unit.hexId, 0);
-    const objectives = new Set(situation.objectives.map(({ hexId }) => hexId));
     const stock = new Map<HexId, number>();
     for (const { piece, hexId } of situation.own) {
-      if (piece.role !== 'DUMP' || String(piece.id).includes('-stock-') || objectives.has(hexId) || notes.claims.unloaded.has(hexId)
+      if (piece.role !== 'DUMP' || String(piece.id).includes('-stock-') || isProtectedObjective(hexId) || notes.claims.unloaded.has(hexId)
         || situation.nearestEnemy(hexId).distance < PICKUP_SAFE_DISTANCE || hexesBetween(hexId, drop) <= DELIVERED_RADIUS) continue;
       stock.set(hexId, (stock.get(hexId) ?? 0) + (piece.resourceQuantity ?? 0));
     }
@@ -1072,7 +1111,7 @@ const truckStep = (context: BotDecisionContext, situation: Situation, facts: Bot
     }
     if (loadHere(unsent.length > 0)) return { kind: 'FETCH', pickup: unit.hexId, claimed: 0 };
     if (carried > 0) return { kind: 'DELIVER', drop: null };
-    return pickupFor(situation, notes, unit, unsent[0] ?? center, unsent.length > 0, deliverable, truckCapacityTokens(facts, unit));
+    return pickupFor(situation, notes, unit, unsent[0] ?? center, unsent.length > 0, deliverable, truckCapacityTokens(facts, unit), sideTraced);
   };
 
   /** The legal move that best closes on `goal` while staying out of enemy reach, if any gets nearer. */
@@ -1395,6 +1434,10 @@ const RAIL_SAFE_DISTANCE = 3;
  */
 const railStep = (context: BotDecisionContext, situation: Situation, facts: BotGameFacts, notes: StepNotes, front: HexId | null): BotDecision | null => {
   if (notes.railDone || front === null) return null;
+  const sideTraced = new Set(context.actions.traceCoverage().hexIds.map(String));
+  const hqs = situation.own.filter((unit) => unit.piece.role === 'HQ');
+  const nearestHqDist = (hexId: HexId) => hqs.length === 0 ? Number.POSITIVE_INFINITY
+    : Math.min(...hqs.map((hq) => hexesBetween(hexId, hq.hexId)));
   // theaterAllocation: a placed, empty truck loads where the plan counted its load; rail leaves that much there (a full
   // truck's worth each) and may move the rest. Leaving the whole hex instead stranded 50-130T at map-edge entries.
   const reserved = new Map<string, number>();
@@ -1421,18 +1464,27 @@ const railStep = (context: BotDecisionContext, situation: Situation, facts: BotG
     // heuristic@79: SP detrained where an HQ can draw it (12.3b) is thrown on to the units as fuel and trace.
     const feedsHq = tokens > 0 && situation.own.some((unit) => unit.piece.role === 'HQ'
       && context.actions.drawReach(action.toHexId).has(String(unit.hexId)) && !context.actions.drawReach(action.fromHexId).has(String(unit.hexId)));
-    if (gain < (feedsHq ? 1 : RAIL_MIN_GAIN_HEXES)) continue;
-    // A garrison's own stock (and SP on an objective) stays where it is.
-    if (action.supply.some(({ sourcePieceId }) => String(sourcePieceId).includes('-stock-'))
-      || (tokens > 0 && situation.objectives.some(({ hexId }) => hexId === action.fromHexId))) continue;
-    // Units ride only when the front is far: a unit near it walks (and keeps its MA for the fight).
-    const units = action.unitIds.filter((id) => {
+    // A garrison's own stock and SP on front-line or untraced objectives stay where they are; rear traced rail-town objectives may forward surplus SP.
+    const protectedObj = situation.objectives.some(({ hexId }) => hexId === action.fromHexId)
+      && (!sideTraced.has(String(action.fromHexId)) || situation.nearestEnemy(action.fromHexId).distance < PICKUP_SAFE_DISTANCE);
+    if (action.supply.some(({ sourcePieceId }) => String(sourcePieceId).includes('-stock-')) || (tokens > 0 && protectedObj)) continue;
+    // Units ride when far from the front (COMBAT >= 10 hexes) or when a REPLACEMENT is > 2 hexes from any HQ and rail puts it within 2 hexes (or >= 3 hexes closer).
+    const combatUnits = action.unitIds.filter((id) => {
       const unit = situation.own.find(({ piece }) => piece.id === id);
       return unit !== undefined && unit.piece.role === 'COMBAT' && hexesBetween(unit.hexId, front) >= 10;
     }).length;
-    if (action.unitIds.length > 0 && units === 0) continue;
-    const value = gain * (tokens + units * 8) + (feedsHq ? tokens * RAIL_HQ_VALUE : 0);
-    if (value > 0 && (!best || value > best.value)) best = { action, value, gain };
+    const replUnits = situation.turnsLeft < 1 || hqs.length === 0 ? 0 : action.unitIds.filter((id) => {
+      const unit = situation.own.find(({ piece }) => piece.id === id);
+      if (!unit || unit.piece.role !== 'REPLACEMENT') return false;
+      const before = nearestHqDist(action.fromHexId);
+      const after = nearestHqDist(action.toHexId);
+      return before > 2 && sideTraced.has(String(action.toHexId)) && (after <= 2 || before - after >= RAIL_MIN_GAIN_HEXES);
+    }).length;
+    if (action.unitIds.length > 0 && combatUnits === 0 && replUnits === 0) continue;
+    if (replUnits === 0 && gain < (feedsHq ? 1 : RAIL_MIN_GAIN_HEXES)) continue;
+    const replGain = replUnits > 0 ? Math.max(1, nearestHqDist(action.fromHexId) - nearestHqDist(action.toHexId)) : 0;
+    const value = Math.max(0, gain) * (tokens + combatUnits * 8) + (feedsHq ? tokens * RAIL_HQ_VALUE : 0) + replUnits * (replGain * 6 + (nearestHqDist(action.toHexId) <= 2 ? 24 : 0));
+    if (value > 0 && (!best || value > best.value)) best = { action, value, gain: replUnits > 0 ? replGain : gain };
   }
   if (!best) { notes.railDone = true; return null; }
   if (best.action.kind === 'RAIL_MOVE') {
@@ -1453,6 +1505,7 @@ const SEA_SAFE_DISTANCE = 3;
  */
 const seaStep = (context: BotDecisionContext, situation: Situation, facts: BotGameFacts, notes: StepNotes, front: HexId | null): BotDecision | null => {
   if (notes.seaDone || front === null) return null;
+  const sideTraced = new Set(context.actions.traceCoverage().hexIds.map(String));
   const roleOf = new Map((context.view.projection?.stacks ?? []).flatMap(({ pieces }) => pieces).map((piece) => [String(piece.id), piece.role]));
   const reserved = new Map<string, number>();
   for (const [truckId, placement] of notes.truckPlan ?? []) {
@@ -1484,8 +1537,10 @@ const seaStep = (context: BotDecisionContext, situation: Situation, facts: BotGa
       value = 1000 + (combat ? 400 : tokens > 0 ? 200 + tokens : 100) + closeness + (safe ? 50 : 0);
     } else {
       const gain = hexesBetween(action.fromHexId, front) - hexesBetween(action.toHexId, front);
+      const protectedObj = situation.objectives.some(({ hexId }) => hexId === action.fromHexId)
+        && (!sideTraced.has(String(action.fromHexId)) || situation.nearestEnemy(action.fromHexId).distance < PICKUP_SAFE_DISTANCE);
       if (gain < RAIL_MIN_GAIN_HEXES || !safe || action.supply.some(({ sourcePieceId }) => String(sourcePieceId).includes('-stock-'))
-        || (tokens > 0 && situation.objectives.some(({ hexId }) => hexId === action.fromHexId))) continue;
+        || (tokens > 0 && protectedObj)) continue;
       // Only ship rear COMBAT units far from the front, matching railStep (never ship HQs/trucks/front-line units away).
       const units = action.unitIds.filter((id) => {
         const unit = situation.own.find(({ piece }) => piece.id === id);
@@ -1604,13 +1659,14 @@ const movementStep = (context: BotDecisionContext, situation: Situation, facts: 
   const forRelief = (unit: OwnUnit) => unit.piece.role === 'TRUCK' && reliefTrucks.has(unit.piece.id)
     && notes.relief!.hexIds.some((hexId) => !notes.relief!.delivered.has(hexId)
       && (!notes.relief!.sent.has(hexId) || notes.relief!.sent.get(hexId) === unit.piece.id));
+  const inMovementPhase = context.view.projection?.sequence.phase === 'MOVEMENT';
   const order = (unit: OwnUnit) => forExtender(unit) ? -2 : forRelief(unit) ? -1
-    : unit.piece.role === 'HQ' ? 0 : notes.stagers?.has(unit.piece.id) ? 0.4 : notes.truckPlan?.has(unit.piece.id) && !notes.truckDelivered?.has(unit.piece.id) ? 0.6 : unit.piece.role === 'COMBAT' ? 1 : unit.piece.role === 'ARTILLERY' ? 2 : unit.piece.role === 'TRUCK' ? 3 : 9;
+    : unit.piece.role === 'HQ' ? 0 : notes.stagers?.has(unit.piece.id) ? 0.4 : notes.truckPlan?.has(unit.piece.id) && !notes.truckDelivered?.has(unit.piece.id) ? 0.6 : unit.piece.role === 'COMBAT' ? 1 : unit.piece.role === 'ARTILLERY' ? 2 : unit.piece.role === 'REPLACEMENT' && inMovementPhase && situation.turnsLeft >= 1 ? 2.5 : unit.piece.role === 'TRUCK' ? 3 : 9;
   const units = situation.own.filter((unit) => order(unit) < 9 && !notes.done.has(unit.piece.id))
     .sort((left, right) => order(left) - order(right) || String(left.piece.id).localeCompare(String(right.piece.id)));
   // heuristic@79: rail and sea wait for the HQs. An HQ in Combat Mode on a railroad hex makes it a station (13.8c), and SP
   // railed to it or beside it is what the HQ throws to the units as fuel and trace (12.3b, 12.5c), before they move.
-  if (context.view.projection?.sequence.phase === 'MOVEMENT' && !units.some((unit) => unit.piece.role === 'HQ')) {
+  if (inMovementPhase && !units.some((unit) => unit.piece.role === 'HQ')) {
     const shipped = seaStep(context, situation, facts, notes, front);
     if (shipped) return shipped;
     const railed = railStep(context, situation, facts, notes, front);
@@ -1619,11 +1675,31 @@ const movementStep = (context: BotDecisionContext, situation: Situation, facts: 
   let engagedCache: readonly HexId[] | null = null;
   const engaged = () => engagedCache ??= engagedEnemyHexes(situation);
   const opponentTurnRemains = situation.turnsLeft > 0 || context.view.projection!.sequence.playerTurnIndex === 0;
+  const knowledge = knowledgeOf(facts);
+  const ownAllPieces = context.view.projection!.stacks.flatMap((s) => s.pieces).filter((p) => p.ownerId === situation.playerId);
+  const hasMobileDead = ownAllPieces.some((p) => p.location.kind === 'ELIMINATED' && ['COMBAT', 'ARTILLERY'].includes(p.role)
+    && knowledge.definition(p)?.counter?.rebuildable
+    && knowledge.definition(p)?.faces.some((f) => f.steps.some((s) => Number(s.movementPointTicks ?? 0) > 0)));
+  const hqNeedsRebuildMode = (hq: OwnUnit): boolean => {
+    if (situation.turnsLeft < 1) return false;
+    const repls = situation.own.filter((u) => u.piece.role === 'REPLACEMENT' && (u.piece.resourceQuantity ?? 0) > 0
+      && hexesBetween(u.hexId, hq.hexId) <= 2 && situation.nearestEnemy(u.hexId).distance >= 2);
+    if (repls.length === 0) return false;
+    // Skip if another friendly HQ already in Combat Mode covers all these Repls.
+    const uncoveredRepls = repls.filter((r) => !situation.own.some((other) => other.piece.role === 'HQ'
+      && other.piece.id !== hq.piece.id && other.piece.mode === 'COMBAT' && hexesBetween(other.hexId, r.hexId) <= 2));
+    if (uncoveredRepls.length === 0) return false;
+    const reducedHere = uncoveredRepls.some((r) => situation.friendlyAt(r.hexId).some((u) => ['COMBAT', 'ARTILLERY'].includes(u.piece.role)
+      && knowledge.definition(u.piece)?.counter?.rebuildable
+      && knowledge.definition(u.piece)!.faces.some((f) => f.steps.some((s) => s.remainingSteps > (u.piece.remainingSteps ?? 0)))));
+    if (!reducedHere && !hasMobileDead) return false;
+    return situation.turnsLeft > 3 || (front !== null && hexesBetween(hq.hexId, front) <= 8);
+  };
   // A combat unit's own trace applies 12.6f (the formation's common route) and 13.1d; others use the side's trace.
   // heuristic@11: HQs and artillery too: an HQ's own throw does not supply itself (12.3b), and an HQ only supplies its
   // own division (13.1d). An HQ's own throw does not feed itself either (12.3b): it needs a dump that reaches it directly.
   const scoringInputs = (unit: OwnUnit) => ({
-    reach: unit.piece.role === 'COMBAT' || unit.piece.role === 'HQ' || unit.piece.role === 'ARTILLERY' ? unitCoverage(unit) : coverage,
+    reach: unit.piece.role === 'COMBAT' || unit.piece.role === 'HQ' || unit.piece.role === 'ARTILLERY' || unit.piece.role === 'REPLACEMENT' ? unitCoverage(unit) : coverage,
     feeds: unit.piece.role === 'COMBAT' || unit.piece.role === 'ARTILLERY' ? unitFeeds(unit) : unit.piece.role === 'HQ' ? context.actions.feedCoverage(unit.piece.id) : sideFeeds,
     engaged: unit.piece.role === 'ARTILLERY' ? engaged() : [] as readonly HexId[],
   });
@@ -1637,9 +1713,22 @@ const movementStep = (context: BotDecisionContext, situation: Situation, facts: 
     const target = notes.targets!.get(unit.piece.id);
     const score = (path: readonly HexId[]) => sum(scoreDestination(situation, scored, target, path, notes, reach, direct, front, w, feeds, opponentTurnRemains, effort, near));
     const stay = score([unit.hexId]);
+    const originTraced = reach.has(unit.hexId);
+    const stage = notes.stagers?.get(unit.piece.id);
+    const objective = notes.theaterObjectives?.get(unit.piece.id);
+    const trucked = objective !== undefined && [...(notes.truckPlan?.values() ?? [])].some((placement) => placement.objective === objective);
+    const attackPos = (hexId: HexId) => objective !== undefined
+      && (situation.enemy.get(objective)?.hasCombatUnit ? hexesBetween(hexId, objective) === 1 : hexId === objective);
     let best: { hexId: HexId; score: number } | null = null;
     for (const { hexId } of context.actions.projectedReach(unit.piece.id, unit.hexId, mode)) {
       if (hexId === unit.hexId) continue;
+      // Skip out-of-trace destinations that preservesFriendlySupply will reject when the unit starts in trace.
+      if (originTraced && !reach.has(hexId)) {
+        const allowedOut = hexId === stage
+          || ((trucked || attackPos(hexId)) && feedSourceFor(notes, feeds, unit, hexId) !== null)
+          || situation.nearestEnemy(hexId).distance <= 1;
+        if (!allowedOut) continue;
+      }
       const value = score([unit.hexId, hexId]);
       if (value > stay && (best === null || value > best.score)) best = { hexId, score: value };
     }
@@ -1648,8 +1737,24 @@ const movementStep = (context: BotDecisionContext, situation: Situation, facts: 
   /** Whether a unit with fuel paid would want to move this phase: Combat units toward their target, HQs and artillery unless deployed in place. */
   const wantsToMove = (unit: OwnUnit): boolean => {
     if (!((unit.profile?.movement ?? 0) > 0)) return false;
+    // Outside Movement Phase (Exploitation), only units that can actually move this phase want to move (11.0a).
+    if (!inMovementPhase && unit.piece.mode !== 'EXPLOITATION' && actions.movementRange(unit.piece.id).length === 0
+      && !actions.fuelPreview(unit.piece.id).some(({ fueledPieceIds }) => fueledPieceIds.includes(unit.piece.id))) return false;
     const target = notes.targets!.get(unit.piece.id);
     if (unit.piece.role === 'COMBAT') return target !== undefined && hexesBetween(unit.hexId, target.hexId) > 0;
+    if (unit.piece.role === 'REPLACEMENT') {
+      if (situation.turnsLeft < 1) return false;
+      const hqs = situation.own.filter((other) => other.piece.role === 'HQ');
+      if (hqs.length === 0) return false;
+      const combatHqs = hqs.filter((hq) => hq.piece.mode === 'COMBAT');
+      const preferredHqs = combatHqs.length > 0 ? combatHqs : hqs;
+      const alreadyPlaced = unitCoverage(unit).has(unit.hexId) && situation.nearestEnemy(unit.hexId).distance >= 2
+        && preferredHqs.some((hq) => hexesBetween(unit.hexId, hq.hexId) <= 2);
+      if (alreadyPlaced) return false;
+      // Only spend fuel on EQ Repls when there is rebuild demand or >= 2 turns remain to use them.
+      if (needsFuel(facts, unit) && !hasMobileDead && situation.turnsLeft < 2) return false;
+      return true;
+    }
     if (unit.piece.role !== 'ARTILLERY' || unit.piece.mode !== 'COMBAT') return true;
     // Artillery already deployed in Combat Mode on a safe, escorted, supplied firing hex covering the effort/engaged target
     // does not need to burn fuel just to stand still.
@@ -1672,7 +1777,6 @@ const movementStep = (context: BotDecisionContext, situation: Situation, facts: 
     const preview = context.actions.fuelPreview(unit.piece.id);
     const single = preview.find(({ method }) => method === 'SINGLE_UNIT')?.tokens ?? FUEL_COSTS.singleUnit;
     const wouldMove = (pieceId: PieceId): boolean => {
-      if (pieceId === unit.piece.id) return true;
       notes.wouldMove ??= new Map();
       let value = notes.wouldMove.get(pieceId);
       if (value === undefined) {
@@ -1687,7 +1791,15 @@ const movementStep = (context: BotDecisionContext, situation: Situation, facts: 
       const option = preview.find(({ method }) => method === action.method);
       return option === undefined ? Number.NEGATIVE_INFINITY : option.fueledPieceIds.filter(wouldMove).length * single - option.tokens;
     };
-    return [...context.actions.candidates('PAY_FUEL', unit.piece.id)].map((action) => ({ action, saving: saving(action) }))
+    return [...context.actions.candidates('PAY_FUEL', unit.piece.id)]
+      .filter((action) => {
+        if (action.kind !== 'PAY_FUEL' || action.method === 'SINGLE_UNIT') return true;
+        const option = preview.find(({ method }) => method === action.method);
+        if (!option) return false;
+        // If this shared payment does not fuel `unit` itself (e.g. an immobile HQ in Exploitation), only pay when it saves SP.
+        return option.fueledPieceIds.includes(unit.piece.id) || saving(action) >= 0;
+      })
+      .map((action) => ({ action, saving: saving(action) }))
       .sort((left, right) => right.saving - left.saving || fuelRank(left.action) - fuelRank(right.action))
       .find(({ action }) => preservesRations(context, action))?.action;
   };
@@ -1698,6 +1810,20 @@ const movementStep = (context: BotDecisionContext, situation: Situation, facts: 
       if (step) return step;
       continue;
     }
+    // In Exploitation Phase, skip units that cannot move this phase (unless an HQ can save SP via HQ fuel for 4+ exploiting movers).
+    if (!inMovementPhase && unit.piece.mode !== 'EXPLOITATION' && actions.movementRange(id).length === 0) {
+      const preview = actions.fuelPreview(id);
+      const canFuelSelf = preview.some(({ fueledPieceIds }) => fueledPieceIds.includes(id));
+      if (!canFuelSelf) {
+        if (unit.piece.role === 'HQ' && !notes.fueled.has(id)) {
+          notes.fueled.add(id);
+          const sharedFuel = chooseFuel(unit);
+          if (sharedFuel) return decision(sharedFuel, `fuel to move (${sharedFuel.kind === 'PAY_FUEL' ? sharedFuel.method : ''})`, [{ term: 'fuel', value: 1 }]);
+        }
+        notes.done.add(id);
+        continue;
+      }
+    }
     const target = notes.targets.get(id);
     const enemyDistance = situation.nearestEnemy(unit.hexId).distance;
     const artilleryEngaged = unit.piece.role === 'ARTILLERY' ? engaged() : [];
@@ -1706,17 +1832,16 @@ const movementStep = (context: BotDecisionContext, situation: Situation, facts: 
       notes.modeSet.add(id);
       // defenderCut: a cutting unit moves in Combat Mode, as its reach was planned, and exerts its ZOC there (4.5).
       let wanted: OcsMode | null = unit.piece.role === 'COMBAT' && notes.cutPlan?.has(id) ? 'COMBAT'
-        : unit.piece.role === 'COMBAT' ? combatUnitMode(situation, unit, target, w)
+        : unit.piece.role === 'COMBAT' ? combatUnitMode(situation, facts, unit, target, w)
         : unit.piece.role === 'ARTILLERY' ? artilleryUnitMode(context, situation, facts, unit, front, effort, artilleryEngaged, unitCoverage(unit), direct, unitFeeds(unit), notes, w, situation.turnsLeft > 0 || context.view.projection!.sequence.playerTurnIndex === 0)
         // An HQ with the army stays in Combat Mode to rebuild units (13.5a); one far behind moves up in Move Mode.
         // A placed HQ moves in Move Mode, as its reach was planned; it throws in either (12.6e).
         : unit.piece.role === 'HQ' && notes.hqPlan?.has(id) && notes.hqPlan.get(id)!.moveTo !== unit.hexId ? 'MOVE'
-        : unit.piece.role === 'HQ' ? (front !== null && (hexesBetween(unit.hexId, front) <= w.hqCombatModeRadius
+        : unit.piece.role === 'HQ' ? (hqNeedsRebuildMode(unit) || (front !== null && (hexesBetween(unit.hexId, front) <= w.hqCombatModeRadius
             // heuristic@79: on a railroad hex an HQ in Combat Mode is a station (13.8c); it stays there while the army is near.
-            || (railheadHex(situation, unit.hexId) && hexesBetween(unit.hexId, front) <= w.hqRailheadReach)) ? 'COMBAT' : 'MOVE') : null;
+            || (railheadHex(situation, unit.hexId) && hexesBetween(unit.hexId, front) <= w.hqRailheadReach))) ? 'COMBAT' : 'MOVE') : null;
       // heuristic@95, zero regret: a combat unit about to move in Move Mode to a hex next to the enemy changes to Combat
-      // Mode when that mode reaches the same hex. Mode change is free (5.4); only Combat Mode units have a ZOC (4.4b) and
-      // the Combat side is the stronger one. A v94 census: 14 of 54 attacker moves that ended next to the enemy in Move Mode.
+      // Mode when Combat Mode reaches the same hex (5.4: free; 4.4b: Combat Mode exerts ZOC and has higher strength).
       if (unit.piece.role === 'COMBAT' && (wanted ?? unit.piece.mode) === 'MOVE' && wantsToMove(unit)) {
         const best = bestProjected(unit, 'MOVE', unit.piece.mode === 'MOVE' ? unit : { ...unit, piece: { ...unit.piece, mode: 'MOVE' } });
         if (best !== null && situation.nearestEnemy(best.hexId).distance <= 1
@@ -1847,20 +1972,10 @@ const movementStep = (context: BotDecisionContext, situation: Situation, facts: 
   }
   // An HQ that could not advance must not spend the following Reinforcement phase in Move Mode
   // beside unused replacements. Restore its rebuild role after movement, without breaking trace.
-  // Rear-area rebuilds need time to reach the front. Late activation regressed a recorded VP position.
-  if (situation.turnsLeft > 3) {
-    const knowledge = knowledgeOf(facts);
-    const ownPieces = context.view.projection!.stacks.flatMap(s => s.pieces).filter(p => p.ownerId === situation.playerId);
-    const mobileDead = ownPieces.some(p => p.location.kind === 'ELIMINATED' && ['COMBAT', 'ARTILLERY'].includes(p.role)
-      && knowledge.definition(p)?.counter?.rebuildable
-      && knowledge.definition(p)?.faces.some(f => f.steps.some(s => Number(s.movementPointTicks ?? 0) > 0)));
-    for (const hq of situation.own.filter(u => u.piece.role === 'HQ' && u.piece.mode === 'MOVE')) {
-      const replacements = situation.own.filter(u => u.piece.role === 'REPLACEMENT' && (u.piece.resourceQuantity ?? 0) > 0 && hexesBetween(u.hexId, hq.hexId) <= 2);
-      const reduced = replacements.some(r => situation.friendlyAt(r.hexId).some(u => ['COMBAT', 'ARTILLERY'].includes(u.piece.role)
-        && knowledge.definition(u.piece)?.counter?.rebuildable
-        && knowledge.definition(u.piece)!.faces.some(f => f.steps.some(s => s.remainingSteps > (u.piece.remainingSteps ?? 0)))));
-      if (!replacements.length || (!mobileDead && !reduced)) continue;
-      const change = actions.candidates('CHANGE_MODE', hq.piece.id).find(a => a.kind === 'CHANGE_MODE' && a.mode === 'COMBAT');
+  if (inMovementPhase) {
+    for (const hq of situation.own.filter((u) => u.piece.role === 'HQ' && u.piece.mode === 'MOVE')) {
+      if (!hqNeedsRebuildMode(hq)) continue;
+      const change = actions.candidates('CHANGE_MODE', hq.piece.id).find((a) => a.kind === 'CHANGE_MODE' && a.mode === 'COMBAT');
       if (change && preservesFriendlySupply(context, change)) return decision(change, 'HQ Combat Mode to use nearby replacements next turn', [{ term: 'rebuild-readiness', value: 1 }]);
     }
   }
@@ -2407,7 +2522,7 @@ export const createHeuristicPolicy = (facts: BotGameFacts, options: HeuristicPol
   const choose = decide(facts, options.weights ?? DEFAULT_HEURISTIC_WEIGHTS);
   return {
     id: 'heuristic',
-    version: options.label === undefined ? '95' : `95+${options.label}`,
+    version: options.label === undefined ? '96' : `96+${options.label}`,
     decide: (context) => {
       const sink = options.debug;
       debug = sink ? (line) => sink(`${context.memory.stepKey} ${String(context.playerId).split(':').at(-1)} ${line}`) : null;

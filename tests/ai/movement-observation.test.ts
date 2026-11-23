@@ -57,7 +57,7 @@ describe('passive movement destination observations', () => {
       expect(report.schemaVersion).toBe(2);
       for (const group of report.movementGroups) {
         expect(group.conditionCoverage).toBe('COMPOSITE_ONLY');
-        expect(['COMBAT', 'HQ', 'ARTILLERY']).toContain(group.role);
+        expect(['COMBAT', 'HQ', 'ARTILLERY', 'REPLACEMENT']).toContain(group.role);
         expect(group.correctionCheckedOrder).toEqual(group.correctionEligibleOrder.slice(0, 12));
         expect(group.supplyCheckedOrder).toEqual(group.improvingOrder.slice(0, group.supplyCheckedOrder.length));
         if (group.selectedCandidateId !== null) {

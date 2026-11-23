@@ -3,7 +3,7 @@ import { gunzipSync } from 'node:zlib';
 import { describe, expect, it } from 'vitest';
 import {
   analyze, createBotActionAccess, createBotRng, createGameplayFixture, createHeuristicPolicy, forecastBarrage, forecastCombat,
-  hashGameState, heuristicWeights, parseGameStateJson, respondToDecision, ruleEngine, serializeGameState,
+  fuelOptions, hashGameState, heuristicWeights, parseGameStateJson, respondToDecision, ruleEngine, serializeGameState,
   type BotDecisionContext, type GameAction, type GameState, type HexId, type RuleFact,
 } from '../../src/index.js';
 import { hexOf, isArtillery, isCombatUnit, isHq, isTransportPoint, usageOf, withStatus, withUsage, TRANSPORT_POINTS_STATUS } from '../../src/rules/pieces.js';
@@ -712,5 +712,130 @@ describe('heuristic@94 census fixes (heuristic@95)', () => {
     const decision = await decideAt(state);
     const internal = (action: GameAction) => Number(ruleEngine.explain(state, action).facts.find(({ key }) => key === 'combat.attackerInternalCount')?.value ?? 0);
     expect(decision?.action.kind === 'DECLARE_COMBAT' && decision.action.targetHexId === '15,12' && internal(decision.action) > 0).toBe(false);
+  }, 60_000);
+});
+
+describe('heuristic@95 census Batch 1 fixes', () => {
+  it('fuelOptions excludes ZOC-negation-locked units (4.5b) so they cannot waste fuel with 0 moves', () => {
+    const base = loadCensusFixture('fuel-adjacent-9800200');
+    const actor = base.sequence.actingPlayerId;
+    const tank = base.pieceState.pieces.find((p) => p.ownerId === actor && String(p.id).endsWith('independent-tank-1:unit'))!;
+    expect(fuelOptions(base, tank).length).toBeGreaterThan(0);
+    const locked: GameState = {
+      ...base,
+      usage: withUsage(base, { ...usageOf(base, tank), negationLocked: true }),
+    };
+    expect(fuelOptions(locked, tank)).toHaveLength(0);
+  });
+
+  it('immobile HQ in EXPLOITATION phase does not pay 4T HQ fuel for fewer than 4 exploiting movers', async () => {
+    const base = loadCensusFixture('fuel-formation-9800200');
+    const actor = base.sequence.actingPlayerId;
+    const hq = base.pieceState.pieces.find((p) => p.ownerId === actor && isHq(base, p) && hexOf(p) !== null)!;
+    const indep = base.pieceState.pieces.find((p) => p.ownerId === actor && String(p.id).includes('independent-') && !isHq(base, p) && hexOf(p) !== null)!;
+    const dump = base.pieceState.pieces.find((p) => p.ownerId === actor && (p.resourceQuantity ?? 0) >= 4)!;
+    const hqHex = hexOf(hq)!;
+    const state: GameState = {
+      ...base,
+      sequence: { ...base.sequence, phase: 'EXPLOITATION', segment: 'MOVEMENT' },
+      usage: [],
+      fuel: { formations: [], hqIds: [] },
+      pieceState: {
+        ...base.pieceState,
+        pieces: base.pieceState.pieces.map((p) =>
+          p.id === hq.id ? { ...p, mode: 'MOVE', currentFaceId: 'move' as typeof p.currentFaceId }
+            : p.id === indep.id ? { ...p, mode: 'EXPLOITATION', location: { kind: 'ON_MAP', hexId: hqHex }, stackOrder: 98 }
+              : p.id === dump.id ? { ...p, location: { kind: 'ON_MAP', hexId: hqHex }, stackOrder: 99, resourceQuantity: 8 }
+                : p),
+      },
+    };
+    // Confirm the engine offers HQ fuel for this single independent exploiting unit, and the policy declines it.
+    const hqAfter = state.pieceState.pieces.find((p) => p.id === hq.id)!;
+    expect(fuelOptions(state, hqAfter).some((o) => o.method === 'HQ')).toBe(true);
+    const decision = await decideAt(state, String(hq.id).split(':').slice(-2).join(':'));
+    expect(decision?.action.kind).not.toBe('PAY_FUEL');
+  }, 60_000);
+
+  it('ADVANCE_HEX lets a lone garrison advance into an empty enemy objective on the final player turn or to trade up VP', () => {
+    const base = loadBarrageFixture();
+    const actor = base.sequence.actingPlayerId;
+    const ownUnits = base.pieceState.pieces.filter((p) => p.ownerId === actor && isCombatUnit(base, p) && hexOf(p) !== null);
+    const garrison = ownUnits[0]!;
+    const fromHex = hexOf(garrison)!;
+    const targetHex = base.configuration.objectives.find((o) => o.hexId !== fromHex)!.hexId;
+    const baseProj = ruleEngine.projectForViewer(base, actor);
+    const makeTest = (turnsLeft: number, playerTurnIndex: 0 | 1, fromVp: number, targetVp: number) => {
+      const projection = {
+        ...baseProj,
+        sequence: { ...baseProj.sequence, gameTurn: base.configuration.turnLimit - turnsLeft, playerTurnIndex },
+        objectives: [
+          { hexId: fromHex, points: fromVp, controllerId: actor },
+          { hexId: targetHex, points: targetVp, controllerId: base.scenario.players.find((p) => p.id !== actor)!.id },
+        ],
+        stacks: baseProj.stacks.map((s) => s.location.kind === 'ON_MAP' && s.location.hexId === fromHex
+          ? { ...s, pieces: s.pieces.filter((p) => p.id === garrison.id) } : s),
+        combat: {
+          transactionId: 'tx:adv', kind: 'REGULAR' as const, step: 'RESOLVING' as const,
+          attackerOwnerId: actor, defenderOwnerId: base.scenario.players.find((p) => p.id !== actor)!.id,
+          targetHexId: targetHex, defenderCount: 0, result: 'Do1',
+        },
+      } as unknown as typeof baseProj;
+      const situation = analyze(projection, actor, { scenario: base.scenario, turnLimit: base.configuration.turnLimit });
+      const options = [
+        { id: `advance:${garrison.id}`, label: `Advance ${garrison.id}`, hexId: targetHex },
+        { id: 'advance:done', label: 'Done', hexId: null },
+      ];
+      const ctx: BotDecisionContext = {
+        seatId: 'seat:test' as BotDecisionContext['seatId'], playerId: actor, rng: createBotRng(7, 'adv', 0),
+        memory: { stepKey: 'combat', actions: 0, notes: new Map() },
+        view: { projection, pendingDecision: { id: 'dec:adv', kind: 'ADVANCE_HEX', ownerId: actor, prompt: 'Advance', options } } as unknown as BotDecisionContext['view'],
+        actions: {
+          families: () => ['RESPOND_DECISION'],
+          candidates: () => options.map((o) => ({ actionId: `cand:${o.id}`, actorId: actor, expectedRevision: base.revision, kind: 'RESPOND_DECISION', decisionId: 'dec:adv', choiceId: o.id })) as unknown as readonly GameAction[],
+          explain: () => ({ current: true, explanation: { actionKind: 'RESPOND_DECISION', allowed: true, reasons: [], facts: [
+            { key: 'supply.advanceFunded', value: true, visibility: 'OWNER_ONLY', ownerId: actor },
+            { key: 'supply.advanceFeedLost', value: 0, visibility: 'OWNER_ONLY', ownerId: actor },
+            { key: 'supply.advanceTraceLost', value: 0, visibility: 'OWNER_ONLY', ownerId: actor },
+            { key: 'supply.advanceMoverHasTrace', value: true, visibility: 'OWNER_ONLY', ownerId: actor },
+          ] } }),
+        } as unknown as BotDecisionContext['actions'],
+      };
+      return respondToDecision(ctx, situation)!;
+    };
+    // Final second-player turn (no enemy turn remains): lone garrison advances to grab the enemy objective.
+    expect(makeTest(0, 1, 4, 2).action).toMatchObject({ choiceId: `advance:${garrison.id}` });
+    // Earlier turn with enemy turn remaining: trade up from 1 VP to 4 VP, but do NOT abandon 4 VP for 2 VP.
+    expect(makeTest(3, 0, 1, 4).action).toMatchObject({ choiceId: `advance:${garrison.id}` });
+    expect(makeTest(3, 0, 4, 2).action).toMatchObject({ choiceId: 'advance:done' });
+  });
+
+  it('motorized combat units do not enter 0-defense STRAT mode when Move Mode road reach already spans the distance (5.8b)', async () => {
+    const base = loadCensusFixture('combat-mode-9800200');
+    const actor = base.sequence.actingPlayerId;
+    // Place an armored unit far (14 hexes) from the nearest enemy, in COMBAT mode: Move Mode (MA 12+) suffices so it must not enter STRAT.
+    const tank = base.pieceState.pieces.find((p) => p.ownerId === actor && isCombatUnit(base, p) && String(p.id).includes('tank'))!;
+    const farHex = base.scenario.mapDefinition.hexes
+      .filter((h) => !h.terrainDefinitionIds.some((t) => String(t) === 'terrain:water'))
+      .sort((a, b) => {
+        const enemies = base.pieceState.pieces.filter((p) => p.ownerId !== actor && p.location.kind === 'ON_MAP' && isCombatUnit(base, p));
+        const dist = (hexId: HexId) => Math.min(...enemies.map((e) => {
+          const [x1, y1] = String(hexId).split(',').map(Number);
+          const [x2, y2] = String(hexOf(e)!).split(',').map(Number);
+          return Math.max(Math.abs(x1! - x2!), Math.abs(y1! - y2!), Math.abs((x1! + y1!) - (x2! + y2!)));
+        }));
+        return dist(b.id) - dist(a.id);
+      })[0]!.id;
+    const state: GameState = {
+      ...base,
+      sequence: { ...base.sequence, phase: 'MOVEMENT', segment: 'MOVEMENT' },
+      usage: [],
+      pieceState: {
+        ...base.pieceState,
+        pieces: base.pieceState.pieces.map((p) => p.id === tank.id
+          ? { ...p, mode: 'COMBAT', currentFaceId: 'combat' as typeof p.currentFaceId, location: { kind: 'ON_MAP', hexId: farHex }, stackOrder: 99 } : p),
+      },
+    };
+    const decision = await decideAt(state, String(tank.id).split(':').slice(-2).join(':'), true);
+    expect(decision?.action.kind === 'CHANGE_MODE' && decision.action.mode === 'STRAT').toBe(false);
   }, 60_000);
 });

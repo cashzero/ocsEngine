@@ -340,16 +340,17 @@ export const allocateTheater = (situation: Situation, access: BotActionAccess, e
   // Truck options: SP unloaded this step where a combat unit can stop now, whose draw (12.3a) reaches attack
   // positions; each truck's drops per objective, most positions covered first, then a traced drop.
   const sideTraced = new Set(access.traceCoverage().hexIds.map(String));
-  // Rear dumps empty trucks load from, by hex, as the move step picks them: away from the enemy, off the objectives,
-  // not an isolated garrison's emergency stock.
+  // Rear dumps empty trucks load from, by hex, as the move step picks them: away from the enemy, not an isolated
+  // garrison's emergency stock, and not SP on an out-of-trace objective hex (traced rear rail-town objectives are loadable).
   const objectiveHexes = new Set(situation.objectives.map(({ hexId }) => String(hexId)));
   const pickups = new Map<string, number>();
   const pickupDumpHex = new Map<string, string>();
   const pickupDumpsAt = new Map<string, string[]>();
   for (const dump of situation.own) {
-    if (dump.piece.role !== 'DUMP' || String(dump.piece.id).includes('-stock-') || objectiveHexes.has(String(dump.hexId))
-      || situation.nearestEnemy(dump.hexId).distance < PICKUP_SAFE_DISTANCE) continue;
     const hexKey = String(dump.hexId);
+    if (dump.piece.role !== 'DUMP' || String(dump.piece.id).includes('-stock-')
+      || (objectiveHexes.has(hexKey) && !sideTraced.has(hexKey))
+      || situation.nearestEnemy(dump.hexId).distance < PICKUP_SAFE_DISTANCE) continue;
     pickups.set(hexKey, (pickups.get(hexKey) ?? 0) + (dump.piece.resourceQuantity ?? 0));
     pickupDumpHex.set(String(dump.piece.id), hexKey);
     pickupDumpsAt.set(hexKey, [...(pickupDumpsAt.get(hexKey) ?? []), String(dump.piece.id)]);

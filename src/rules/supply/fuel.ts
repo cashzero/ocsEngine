@@ -8,6 +8,7 @@ import {
   isHq,
   isEligibleMover,
   isIndependent,
+  isMoving,
   isMultiUnitFormation,
   mobilityOf,
   needsFuel,
@@ -93,9 +94,17 @@ export interface FuelOption {
   readonly fueledPieceIds: readonly PieceId[];
 }
 
+/** 12.5c, 4.5b, 6.1g, 13.8d: only units not locked/finished/built this phase can be fueled to spend MP. */
+const canSpendMpThisPhase = (state: GameState, unit: PieceState): boolean => {
+  if (!isEligibleMover(state, unit)) return false;
+  const usage = usageOf(state, unit);
+  if (usage.negationLocked || (usage.moved && !isMoving(state, unit.id))) return false;
+  return !state.air.builderIds.includes(unit.id);
+};
+
 const awaitingFuel = (state: GameState, ids: readonly PieceId[]): readonly PieceId[] => ids.filter((id) => {
   const unit = pieceById(state, id);
-  return unit !== undefined && needsFuel(state, unit) && fuelCoverage(state, unit) === null && isEligibleMover(state, unit);
+  return unit !== undefined && needsFuel(state, unit) && fuelCoverage(state, unit) === null && canSpendMpThisPhase(state, unit);
 });
 
 /** Formation Method coverage from one dump: the common route that reaches the most members (12.5c A). */
@@ -120,7 +129,7 @@ export const fuelOptions = (state: GameState, piece: PieceState): readonly FuelO
   const options: FuelOption[] = [];
   const dumps = dumpsReaching(state, piece.ownerId, hexId, piece);
   // Fuel is paid when a unit is about to spend MP (12.5c): only for units that may move this phase.
-  if (needsFuel(state, piece) && fuelCoverage(state, piece) === null && isEligibleMover(state, piece)) {
+  if (needsFuel(state, piece) && fuelCoverage(state, piece) === null && canSpendMpThisPhase(state, piece)) {
     const single = dumps.filter(({ availableQuantity }) => availableQuantity >= FUEL_COSTS.singleUnit);
     if (single.length > 0) options.push({ method: 'SINGLE_UNIT', pieceId: piece.id, tokens: FUEL_COSTS.singleUnit, sources: single, coveredPieceIds: [piece.id], fueledPieceIds: [piece.id] });
     const formationId = formationOf(state, piece);
