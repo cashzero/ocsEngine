@@ -134,13 +134,22 @@ export const fuelOptions = (state: GameState, piece: PieceState): readonly FuelO
     if (single.length > 0) options.push({ method: 'SINGLE_UNIT', pieceId: piece.id, tokens: FUEL_COSTS.singleUnit, sources: single, coveredPieceIds: [piece.id], fueledPieceIds: [piece.id] });
     const formationId = formationOf(state, piece);
     if (isMultiUnitFormation(state, formationId) && !state.fuel.formations.some((entry) => entry.playerId === piece.ownerId && entry.formationId === formationId)) {
-      const sources = dumps.filter(({ pieceId, availableQuantity }) => availableQuantity >= FUEL_COSTS.formation
-        && formationCoverage(state, piece.ownerId, formationId!, pieceId).includes(piece.id));
-      if (sources.length > 0) {
-        const coveredPieceIds = formationCoverage(state, piece.ownerId, formationId!, sources[0]!.pieceId);
+      const scored = dumps
+        .filter(({ availableQuantity }) => availableQuantity >= FUEL_COSTS.formation)
+        .map((source, index) => {
+          const covered = formationCoverage(state, piece.ownerId, formationId!, source.pieceId);
+          return { source, index, covered, fueled: awaitingFuel(state, covered) };
+        })
+        .filter(({ covered }) => covered.includes(piece.id))
+        .sort((left, right) => right.fueled.length - left.fueled.length
+          || right.covered.length - left.covered.length
+          || left.index - right.index);
+      if (scored.length > 0) {
+        const best = scored[0]!;
         options.push({
-          method: 'FORMATION', pieceId: piece.id, tokens: FUEL_COSTS.formation, sources,
-          coveredPieceIds, fueledPieceIds: awaitingFuel(state, coveredPieceIds),
+          method: 'FORMATION', pieceId: piece.id, tokens: FUEL_COSTS.formation,
+          sources: scored.map(({ source }) => source),
+          coveredPieceIds: best.covered, fueledPieceIds: best.fueled,
         });
       }
     }

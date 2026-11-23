@@ -6,7 +6,7 @@ import {
   fuelOptions, hashGameState, heuristicWeights, parseGameStateJson, respondToDecision, ruleEngine, serializeGameState,
   type BotDecisionContext, type GameAction, type GameState, type HexId, type RuleFact,
 } from '../../src/index.js';
-import { hexOf, isArtillery, isCombatUnit, isHq, isTransportPoint, usageOf, withStatus, withUsage, TRANSPORT_POINTS_STATUS } from '../../src/rules/pieces.js';
+import { formationOf, hexOf, isArtillery, isCombatUnit, isHq, isTransportPoint, needsFuel, usageOf, withStatus, withUsage, TRANSPORT_POINTS_STATUS } from '../../src/rules/pieces.js';
 import { availableTokens, unitsNeedingSupply } from '../../src/rules/supply/supply.js';
 
 const factList = (entries: Record<string, string | number>): RuleFact[] =>
@@ -706,12 +706,23 @@ describe('heuristic@94 census fixes (heuristic@95)', () => {
     expect(moved?.action.kind === 'MOVE_PIECE' && moved.action.path.at(-1)).toBe('5,12');
   }, 120_000);
 
-  it('counts the recovery of internal stocks (12.10e) against an attack', async () => {
-    // heuristic@94 attacked 15,12 at 4:1 with two attackers on internal stocks for a small expected gain.
+  it('charges internal-stock attackers only their 12.10e recovery cost (2T/unit, 0T on final turn) without double-charging dump supply', async () => {
     const state = loadCensusFixture('internal-stocks-9800202');
     const decision = await decideAt(state);
-    const internal = (action: GameAction) => Number(ruleEngine.explain(state, action).facts.find(({ key }) => key === 'combat.attackerInternalCount')?.value ?? 0);
-    expect(decision?.action.kind === 'DECLARE_COMBAT' && decision.action.targetHexId === '15,12' && internal(decision.action) > 0).toBe(false);
+    expect(decision?.action).toMatchObject({ kind: 'DECLARE_COMBAT', targetHexId: '15,12' });
+    const term = (name: string) => decision?.breakdown.find((entry) => entry.term === name)?.value ?? 0;
+    const combatSupply = heuristicWeights().combatSupply;
+    expect(term('supply')).toBeCloseTo(0, 6);
+    expect(term('internal-stocks')).toBeCloseTo(-2 * 2 * combatSupply, 6);
+
+    const finalTurn: GameState = {
+      ...state,
+      configuration: { ...state.configuration, turnLimit: state.sequence.gameTurn },
+    };
+    const finalDecision = await decideAt(finalTurn);
+    const finalTerm = (name: string) => finalDecision?.breakdown.find((entry) => entry.term === name)?.value ?? 0;
+    expect(finalTerm('supply')).toBeCloseTo(0, 6);
+    expect(finalTerm('internal-stocks')).toBeCloseTo(0, 6);
   }, 60_000);
 });
 
@@ -838,4 +849,219 @@ describe('heuristic@95 census Batch 1 fixes', () => {
     const decision = await decideAt(state, String(tank.id).split(':').slice(-2).join(':'), true);
     expect(decision?.action.kind === 'CHANGE_MODE' && decision.action.mode === 'STRAT').toBe(false);
   }, 60_000);
+});
+
+describe('heuristic@97 verified bugfixes', () => {
+  it('reinforcementStep places arriving REPLACEMENT within 2 hexes of a COMBAT-mode HQ over a MOVE-mode HQ (13.5a)', async () => {
+    const stored = JSON.parse(gunzipSync(readFileSync(new URL('./fixtures/vp-placement-1235002.state.json.gz', import.meta.url))).toString()) as { snapshot: string };
+    const parsed = parseGameStateJson(stored.snapshot);
+    if (!parsed.ok) throw new Error('Cannot load placement fixture');
+    const base = parsed.value;
+    const actor = base.sequence.actingPlayerId;
+    const hqs = base.pieceState.pieces.filter((p) => p.ownerId === actor && isHq(base, p) && hexOf(p) !== null);
+    expect(hqs.length).toBeGreaterThanOrEqual(2);
+    const combatHq = hqs[0]!;
+    const combatHex = hexOf(combatHq)!;
+    const state: GameState = {
+      ...base,
+      pieceState: {
+        ...base.pieceState,
+        pieces: base.pieceState.pieces.map((p) => p.ownerId === actor && isHq(base, p)
+          ? (p.id === combatHq.id
+            ? { ...p, mode: 'COMBAT' as const, currentFaceId: 'combat' as typeof p.currentFaceId }
+            : { ...p, mode: 'MOVE' as const, currentFaceId: 'move' as typeof p.currentFaceId })
+          : p),
+      },
+    };
+    const decision = await decideAt(state);
+    expect(decision?.action.kind).toBe('PLACE_REINFORCEMENT');
+    if (decision?.action.kind === 'PLACE_REINFORCEMENT') {
+      const dist = (a: HexId, b: HexId) => {
+        const [x1, y1] = String(a).split(',').map(Number);
+        const [x2, y2] = String(b).split(',').map(Number);
+        return Math.max(Math.abs(x1! - x2!), Math.abs(y1! - y2!), Math.abs((x1! + y1!) - (x2! + y2!)));
+      };
+      expect(dist(decision.action.hexId, combatHex)).toBeLessThanOrEqual(2);
+    }
+  }, 30_000);
+
+  it('unfueled Leg-Combat / Truck-Move combat units do not flip onto their immobile Truck face and flip back to free Leg Combat Mode (12.5a)', async () => {
+    const base = loadCensusFixture('combat-mode-9800200');
+    const actor = base.sequence.actingPlayerId;
+    const legTruck = base.pieceState.pieces.find((p) => {
+      if (p.ownerId !== actor || !isCombatUnit(base, p) || hexOf(p) === null) return false;
+      const def = base.scenario.pieceCatalog.definitions.find((d) => d.id === p.definitionId);
+      const cf = def?.faces.find((f) => f.id === 'combat')?.mobilityClassDefinitionId;
+      const mf = def?.faces.find((f) => f.id === 'move')?.mobilityClassDefinitionId;
+      return String(cf) === 'mobility:leg' && (String(mf) === 'mobility:truck' || String(mf) === 'mobility:tracked');
+    })!;
+    expect(legTruck).toBeDefined();
+    const enemies = base.pieceState.pieces.filter((p) => p.ownerId !== actor && p.location.kind === 'ON_MAP' && isCombatUnit(base, p));
+    const distToEnemy = (hexId: HexId) => Math.min(...enemies.map((e) => {
+      const [x1, y1] = String(hexId).split(',').map(Number);
+      const [x2, y2] = String(hexOf(e)!).split(',').map(Number);
+      return Math.max(Math.abs(x1! - x2!), Math.abs(y1! - y2!), Math.abs((x1! + y1!) - (x2! + y2!)));
+    }));
+    const farHex = base.scenario.mapDefinition.hexes
+      .find((h) => !h.terrainDefinitionIds.some((t) => String(t) === 'terrain:water') && distToEnemy(h.id) >= 10)!.id;
+    const state: GameState = {
+      ...base,
+      sequence: { ...base.sequence, phase: 'MOVEMENT', segment: 'MOVEMENT' },
+      usage: [],
+      fuel: { formations: [], hqIds: [] },
+      pieceState: {
+        ...base.pieceState,
+        pieces: base.pieceState.pieces
+          .filter((p) => !(p.ownerId === actor && (p.resourceQuantity ?? 0) > 0))
+          .map((p) => p.id === legTruck.id
+            ? { ...p, mode: 'MOVE' as const, currentFaceId: 'move' as typeof p.currentFaceId, location: { kind: 'ON_MAP' as const, hexId: farHex }, stackOrder: 99 } : p),
+        relations: [],
+      },
+    };
+    const decision = await decideAt(state, String(legTruck.id).split(':').slice(-2).join(':'), true);
+    expect(decision?.action).toMatchObject({ kind: 'CHANGE_MODE', pieceId: legTruck.id, mode: 'COMBAT' });
+  }, 60_000);
+
+  it('queryHqThrow uses the shorter Move-face throw range when relocating a Combat-Mode HQ to another hex (5.4 / 12.3b)', () => {
+    const base = loadBarrageFixture();
+    const actor = base.sequence.actingPlayerId;
+    const hq = base.pieceState.pieces.find((p) => p.ownerId === actor && isHq(base, p) && hexOf(p) !== null)!;
+    const origin = hexOf(hq)!;
+    const combatHqState: GameState = {
+      ...base,
+      pieceState: {
+        ...base.pieceState,
+        pieces: base.pieceState.pieces.map((p) => p.id === hq.id
+          ? { ...p, mode: 'COMBAT' as const, currentFaceId: 'combat' as typeof p.currentFaceId } : p),
+      },
+    };
+    const moveHqState: GameState = {
+      ...base,
+      pieceState: {
+        ...base.pieceState,
+        pieces: base.pieceState.pieces.map((p) => p.id === hq.id
+          ? { ...p, mode: 'MOVE' as const, currentFaceId: 'move' as typeof p.currentFaceId } : p),
+      },
+    };
+    const otherHex = base.scenario.mapDefinition.hexes
+      .find((h) => h.id !== origin && !h.terrainDefinitionIds.some((t) => String(t) === 'terrain:water')
+        && ruleEngine.queryHqThrow(moveHqState, actor, hq.id, h.id).value!.fed)!.id;
+    const relocatedFromCombat = ruleEngine.queryHqThrow(combatHqState, actor, hq.id, otherHex).value!;
+    const relocatedFromMove = ruleEngine.queryHqThrow(moveHqState, actor, hq.id, otherHex).value!;
+    expect(relocatedFromCombat.hexIds).toEqual(relocatedFromMove.hexIds);
+  });
+
+  it('ADVANCE_HEX rejects an out-of-trace mover when advanceTraceLost=1 (another friendly unit lost trace)', () => {
+    const base = loadBarrageFixture();
+    const actor = base.sequence.actingPlayerId;
+    const mover = base.pieceState.pieces.find((p) => p.ownerId === actor && isCombatUnit(base, p) && hexOf(p) !== null)!;
+    const fromHex = hexOf(mover)!;
+    const targetHex = base.configuration.objectives.find((o) => o.hexId !== fromHex)!.hexId;
+    const baseProj = ruleEngine.projectForViewer(base, actor);
+    const run = (moverStartedInTrace: boolean) => {
+      const projection = {
+        ...baseProj,
+        sequence: { ...baseProj.sequence, gameTurn: 3, playerTurnIndex: 0 },
+        objectives: [{ hexId: targetHex, points: 4, controllerId: base.scenario.players.find((p) => p.id !== actor)!.id }],
+        combat: {
+          transactionId: 'tx:adv-trace', kind: 'REGULAR' as const, step: 'RESOLVING' as const,
+          attackerOwnerId: actor, defenderOwnerId: base.scenario.players.find((p) => p.id !== actor)!.id,
+          targetHexId: targetHex, defenderCount: 0, result: 'Do1',
+        },
+      } as unknown as typeof baseProj;
+      const situation = analyze(projection, actor, { scenario: base.scenario, turnLimit: base.configuration.turnLimit });
+      const options = [
+        { id: `advance:${mover.id}`, label: `Advance ${mover.id}`, hexId: targetHex },
+        { id: 'advance:done', label: 'Done', hexId: null },
+      ];
+      const ctx: BotDecisionContext = {
+        seatId: 'seat:test' as BotDecisionContext['seatId'], playerId: actor, rng: createBotRng(7, 'adv-trace', 0),
+        memory: { stepKey: 'combat', actions: 0, notes: new Map() },
+        view: { projection, pendingDecision: { id: 'dec:adv-trace', kind: 'ADVANCE_HEX', ownerId: actor, prompt: 'Advance', options } } as unknown as BotDecisionContext['view'],
+        actions: {
+          families: () => ['RESPOND_DECISION'],
+          candidates: () => options.map((o) => ({ actionId: `cand:${o.id}`, actorId: actor, expectedRevision: base.revision, kind: 'RESPOND_DECISION', decisionId: 'dec:adv-trace', choiceId: o.id })) as unknown as readonly GameAction[],
+          traceCoverage: () => ({ hexIds: moverStartedInTrace ? [fromHex] : [], hqIds: [], sourceHexIds: [] }),
+          explain: () => ({ current: true, explanation: { actionKind: 'RESPOND_DECISION', allowed: true, reasons: [], facts: [
+            { key: 'supply.advanceFunded', value: true, visibility: 'OWNER_ONLY', ownerId: actor },
+            { key: 'supply.advanceFeedLost', value: 0, visibility: 'OWNER_ONLY', ownerId: actor },
+            { key: 'supply.advanceTraceLost', value: 1, visibility: 'OWNER_ONLY', ownerId: actor },
+            { key: 'supply.advanceMoverHasTrace', value: false, visibility: 'OWNER_ONLY', ownerId: actor },
+          ] } }),
+        } as unknown as BotDecisionContext['actions'],
+      };
+      return respondToDecision(ctx, situation)!;
+    };
+    expect(run(false).action).toMatchObject({ choiceId: 'advance:done' });
+    expect(run(true).action).toMatchObject({ choiceId: `advance:${mover.id}` });
+  });
+
+  it('fuelOptions orders FORMATION sources by largest formation coverage so preview and default source match best dump (12.5c)', () => {
+    const base = loadCensusFixture('fuel-formation-9800200');
+    const actor = base.sequence.actingPlayerId;
+    const byForm = new Map<string, typeof base.pieceState.pieces[number][]>();
+    for (const p of base.pieceState.pieces) {
+      if (p.ownerId !== actor || hexOf(p) === null || !needsFuel(base, p)) continue;
+      const form = formationOf(base, p);
+      if (form) byForm.set(String(form), [...(byForm.get(String(form)) ?? []), p]);
+    }
+    const members = [...byForm.values()].find((group) => group.length >= 2)!;
+    const [unitA, unitB] = [members[0]!, members[1]!];
+    const formIds = new Set(members.map((m) => m.id));
+    const dumps = base.pieceState.pieces.filter((p) => p.ownerId === actor && hexOf(p) !== null && (p.resourceQuantity ?? 0) >= 4);
+    expect(dumps.length).toBeGreaterThanOrEqual(2);
+    const [dumpA, dumpB] = [dumps[0]!, dumps[1]!];
+    const enemies = base.pieceState.pieces.filter((p) => p.ownerId !== actor && hexOf(p) !== null);
+    const hqIds = new Set(base.pieceState.pieces.filter((p) => p.ownerId === actor && isHq(base, p)).map((p) => p.id));
+    const land = base.scenario.mapDefinition.hexes
+      .filter((h) => !h.terrainDefinitionIds.some((t) => String(t) === 'terrain:water'))
+      .map((h) => h.id);
+    const dist = (a: HexId, b: HexId) => {
+      const [x1, y1] = String(a).split(',').map(Number);
+      const [x2, y2] = String(b).split(',').map(Number);
+      return Math.max(Math.abs(x1! - x2!), Math.abs(y1! - y2!), Math.abs((x1! + y1!) - (x2! + y2!)));
+    };
+    const clearOfEnemy = (h: HexId) => enemies.every((e) => dist(h, hexOf(e)!) >= 5);
+    const candidates = land.filter(clearOfEnemy);
+    const drawReachOf = (h: HexId) => new Set(ruleEngine.queryDrawReach(base, actor, h).value);
+    let hexDumpA: HexId | null = null;
+    let hexUnitA: HexId | null = null;
+    let hexDumpB: HexId | null = null;
+    for (const h1 of candidates) {
+      const reachA = drawReachOf(h1);
+      const h2 = candidates.find((h) => h !== h1 && reachA.has(h));
+      if (!h2) continue;
+      const h3 = candidates.find((h) => h !== h1 && h !== h2 && !reachA.has(h) && drawReachOf(h).has(h2));
+      if (!h3) continue;
+      hexDumpA = h1; hexUnitA = h2; hexDumpB = h3;
+      break;
+    }
+    expect(hexDumpA && hexUnitA && hexDumpB).toBeTruthy();
+    const state: GameState = {
+      ...base,
+      sequence: { ...base.sequence, phase: 'MOVEMENT', segment: 'MOVEMENT' },
+      usage: [],
+      fuel: { formations: [], hqIds: [] },
+      pieceState: {
+        ...base.pieceState,
+        pieces: base.pieceState.pieces
+          .filter((p) => !hqIds.has(p.id)
+            && (!formIds.has(p.id) || p.id === unitA.id || p.id === unitB.id)
+            && (p.ownerId !== actor || (p.resourceQuantity ?? 0) === 0 || p.id === dumpA.id || p.id === dumpB.id))
+          .map((p) => {
+            if (p.id === dumpA.id) return { ...p, location: { kind: 'ON_MAP', hexId: hexDumpA! }, resourceQuantity: 8 };
+            if (p.id === dumpB.id) return { ...p, location: { kind: 'ON_MAP', hexId: hexDumpB! }, resourceQuantity: 4 };
+            if (p.id === unitA.id) return { ...p, location: { kind: 'ON_MAP', hexId: hexUnitA! }, mode: 'MOVE', currentFaceId: 'move' as typeof p.currentFaceId };
+            if (p.id === unitB.id) return { ...p, location: { kind: 'ON_MAP', hexId: hexDumpB! }, mode: 'MOVE', currentFaceId: 'move' as typeof p.currentFaceId };
+            return p;
+          }),
+      },
+    };
+    const uA = state.pieceState.pieces.find((p) => p.id === unitA.id)!;
+    const formOpt = fuelOptions(state, uA).find((o) => o.method === 'FORMATION');
+    expect(formOpt).toBeDefined();
+    expect(formOpt!.sources[0]!.pieceId).toBe(dumpB.id);
+    expect(formOpt!.fueledPieceIds).toContain(unitA.id);
+    expect(formOpt!.fueledPieceIds).toContain(unitB.id);
+  });
 });

@@ -213,7 +213,8 @@ interface HqOption {
 export const allocateTheater = (situation: Situation, access: BotActionAccess, exclude: ReadonlySet<PieceId>,
   rating: (piece: ProjectedPiece) => number, discount: number,
   modeFor: (unit: OwnUnit, objective: HexId, defended: boolean) => OcsMode | null,
-  truckTokens: (truck: OwnUnit) => number, bridge = false, logistics = true, advanceTraceMinVp = 0, minProbability = 0): TheaterPlan => {
+  truckTokens: (truck: OwnUnit) => number, bridge = false, logistics = true, advanceTraceMinVp = 0, minProbability = 0,
+  canMoveInMode?: (unit: OwnUnit, mode: OcsMode | null) => boolean): TheaterPlan => {
   const me = situation.playerId;
   const objectives = situation.objectives.filter((objective) => objective.controllerId !== me);
   if (objectives.length === 0) return { groups: [], hqs: [], trucks: [], bridges: [], traceAdvances: [] };
@@ -248,8 +249,9 @@ export const allocateTheater = (situation: Situation, access: BotActionAccess, e
       const mode = modeFor(unit, objective.hexId, blocked(objective.hexId));
       // Step 2 approaches the objective directly: never stay in STRAT mode (5.8a blocks entering enemy ZOC).
       const nextMode: OcsMode | null = mode === 'STRAT' ? (blocked(objective.hexId) ? 'COMBAT' : 'MOVE') : mode;
-      // 12.5a: a unit that needs fuel and has no way to pay it stays where it is this step.
-      const now = mobile.get(unit.piece.id) ? reachFrom(unit.piece.id, unit.hexId, mode) : new Set([String(unit.hexId)]);
+      // 12.5a: a unit that needs fuel on its planned face and has no way to pay it stays where it is this step.
+      const isMobileNow = canMoveInMode ? canMoveInMode(unit, mode) : (mobile.get(unit.piece.id) ?? false);
+      const now = isMobileNow ? reachFrom(unit.piece.id, unit.hexId, mode) : new Set([String(unit.hexId)]);
       nowReach.set(`${unit.piece.id}|${objective.hexId}`, now);
       modeOf.set(`${unit.piece.id}|${objective.hexId}`, nextMode);
       if (!stagingReach.has(objective.hexId)) stagingReach.set(objective.hexId, new Set());
@@ -257,12 +259,12 @@ export const allocateTheater = (situation: Situation, access: BotActionAccess, e
       const first = attackHexes(now, objective.hexId);
       const second = new Set(first);
       const stride = Math.max(...[...now].map((hex) => hexesBetween(unit.hexId, hex)));
-      if (discount > 0 && !mobile.get(unit.piece.id)) {
+      if (discount > 0 && !isMobileNow) {
         for (const hex of attackHexes(reachFrom(unit.piece.id, unit.hexId, nextMode), objective.hexId)) second.add(hex);
       } else if (discount > 0 && hexesBetween(unit.hexId, objective.hexId) <= 2 * stride + 1) {
-        // A STRAT-mode unit will not stop within stratSafeDistance (5) of an enemy stack (heuristic.ts:strat-near-enemy).
+        // A STRAT-mode unit will not stop within stratSafeDistance (3) of an enemy stack (heuristic.ts:strat-near-enemy).
         const staging = [...now].filter((hex) => hex !== String(objective.hexId) && !blocked(hex)
-          && (mode !== 'STRAT' || situation.nearestEnemy(hex as HexId).distance > 5))
+          && (mode !== 'STRAT' || situation.nearestEnemy(hex as HexId).distance > 3))
           .sort((left, right) => hexesBetween(left, objective.hexId) - hexesBetween(right, objective.hexId) || left.localeCompare(right))[0];
         if (staging !== undefined) for (const hex of attackHexes(reachFrom(unit.piece.id, staging as HexId, nextMode), objective.hexId)) second.add(hex);
       }

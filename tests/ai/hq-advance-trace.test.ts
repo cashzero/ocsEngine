@@ -7,7 +7,7 @@ import { createBotRng, createHeuristicPolicy, heuristicWeights, hexDistanceBetwe
 
 // 2800311 of heuristic@88's independent batch (Eastern Europe), Game Turn 4, start of attacker's Movement segment.
 // Axis independent-hq-1 at 13,16 is unassigned by the theater plan and moved to 11,15 under with-army; from 7,19
-// (safe >= 3 from enemy, fed, keeps all dependents) its throw covers uncovered open objectives 0,19 and 0,22
+// (safe >= 3 from enemy, fed, keeps all dependents) its relocated Move-face throw covers uncovered open objective 0,22
 // (docs/quality/evidence/ai-s15-hq-placement-2026-11-19/README.md).
 const fixture = (name: string): GameState => {
   const stored = JSON.parse(gunzipSync(readFileSync(join(__dirname, 'fixtures', `${name}.state.json.gz`))).toString()) as { snapshot: string };
@@ -65,7 +65,8 @@ describe('hqAdvanceTrace (bot-hq-logistics-plan, S15)', () => {
 
     const thrown = ruleEngine.queryHqThrow(state, attackerId, hq.id, placed!.moveTo).value!;
     expect(thrown.fed).toBe(true);
-    expect(thrown.hexIds.some((h) => hexDistanceBetween(h, '0,19' as HexId) <= 1)).toBe(true);
+    // 5.4: relocating flips a Combat-mode HQ to Move Mode, whose shorter throw reaches 0,22 (not 0,19).
     expect(thrown.hexIds.some((h) => hexDistanceBetween(h, '0,22' as HexId) <= 1)).toBe(true);
+    expect(thrown.hexIds.some((h) => hexDistanceBetween(h, '0,19' as HexId) <= 1)).toBe(false);
   }, 60_000);
 });

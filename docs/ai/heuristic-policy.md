@@ -1,8 +1,8 @@
-# Heuristic 策略（標準：heuristic@96）
+# Heuristic 策略（標準：heuristic@97）
 
 ## 範圍
 
-標準電腦策略 `heuristic@96` 如何做決定：各階段做什麼、目標分配與移動評分、補給保護、戰鬥、重建與待決回應，
+標準電腦策略 `heuristic@97` 如何做決定：各階段做什麼、目標分配與移動評分、補給保護、戰鬥、重建與待決回應，
 以及做過哪些嘗試、為什麼不採用。實作：`src/ai/policies/heuristic.ts`、權重 `src/ai/policies/heuristic-weights.ts`、
 待決回應 `src/ai/decisions.ts`。介面與邊界見 [architecture.md](architecture.md)，強度量測見 [evaluation.md](evaluation.md)。
 
@@ -131,10 +131,10 @@
 - **從持有點出擊的風險**（v75）：攻擊者站在己方持有的目標點上、且留下的戰力低於該點威脅 × holdRatio，而敵方之後還有
   回合時，扣分「攻擊者損失或 option 的期望值（上限 1）× 該點分差 VP × 25 × 0.25 × 出擊戰力占比」。
 - **地面砲擊（`barrageGroupsByCost: 1`，v92 預設；v93 修正效能與 `[1/2]`）**：對戰鬥單位按每個可支付的砲擊表價位，提供結果欄位最高的合法砲組（同價同欄優先較少砲兵；設施砲擊在價位分組查詢時亦保留單砲子集）。目標可見地面戰鬥單位均已 DG 時不再重複計入 DG 收益。`forecastBarrage` 依 OCS 10.0c 區分 `[1/2]`（有正確觀測且非 L3+ 壕溝計 `0.5` 步，否則 `0` 步，v93）。改以期望值 `barrageCombatGain` 評估跟攻增益：`P(DG) × combatGain + E[steps] × 10 − costT × 2.5`（門檻 2）；`barrageFollowUp` 僅掃描該目標格並於 `(actorId, targetHexId)` 快取，消除 200 候選截斷與重複全圖計算（v93）。空中砲擊只打主攻目標或己方單位相鄰且未 DG 的敵軍；每格每階段仍只能受一次砲擊（10.0e）。
-- **模式與燃料保護（v93；v96 擴充）**：戰鬥單位於接近敵軍（≤ `stratSafeDistance + 2`）或接近目標（< `stratModeTargetDistance`）時主動由 `STRAT` 切回 `MOVE`，避免在距敵 4 格永久死鎖；v96 起機動／履帶單位在 `MOVE` 道路可達範圍內（距敵 ≤ `moveMa × 2` 或距目標 ≤ `moveMa × 1.5`）改用全防禦戰力的 `MOVE` 而非 0 防禦的 `STRAT`（5.8b）。單位（含戰鬥模式 `MA = 0` HQ）僅在目前面 `movement > 0` 時支付移動燃料；v96 規則查詢 `fuelOptions` 排除 `negationLocked`／本階段已完動／本回合築壕單位，Exploitation 跳過無法移動的單位（HQ 僅於共付能省 SP 時才付），且 `bestProjected` 濾除會被 `preservesFriendlySupply` 拒絕的離 trace 終點。
+- **模式與燃料保護（v93；v96、v97 擴充）**：戰鬥單位於接近敵軍（≤ `stratSafeDistance + 2`）或接近目標（< `stratModeTargetDistance`）時主動由 `STRAT` 切回 `MOVE`，避免在距敵 4 格永久死鎖；v96 起機動／履帶單位在 `MOVE` 道路可達範圍內（距敵 ≤ `moveMa × 2` 或距目標 ≤ `moveMa × 1.5`）改用全防禦戰力的 `MOVE` 而非 0 防禦的 `STRAT`（5.8b）；v97 起未加油的「Leg Combat／Truck Move」雙面戰鬥單位保持或切回免費的 Leg `COMBAT` 面（不誤翻至無法移動的 Truck 面，`theater.ts` 同步以 `canMoveInMode` 判斷可動性，且 `STRAT` 中繼格距敵條件對齊 `stratSafeDistance = 3`）。單位（含戰鬥模式 `MA = 0` HQ）僅在目前面 `movement > 0` 時支付移動燃料；v96 規則查詢 `fuelOptions` 排除 `negationLocked`／本階段已完動／本回合築壕單位，v97 依 `FORMATION` 覆蓋單位數排序來源補給堆使預覽與預設來源一致，並移除 `chooseFuel` 過期的整段 `notes.wouldMove` 快取；Exploitation 跳過無法移動的單位（HQ 僅於共付能省 SP 時才付），且 `bestProjected` 濾除會被 `preservesFriendlySupply` 拒絕的離 trace 終點。
 - **燃料只為會移動的單位付，並依使用者計價（v95）**：付燃料前先以 `projectedReach`（假設已加油）和移動評分找最佳終點，沒有任何終點的分數高於原地不動就不付。計費方式依實際受益單位計價（12.5c）：Formation／HQ Method 每次 1 SP（4T），只有它涵蓋的單位中（`fuelPreview` 的 `fueledPieceIds`）本階段會移動的數目 × 1T 不低於 4T 時才採用，否則付 Single-Unit 的 1T；同價時仍優先 Formation、HQ（燃料可用到本方 Clean Up）。
 - **零後悔 Combat Mode（v95）**：戰鬥單位將以 Move Mode 移動、而 Move Mode 的最佳終點鄰接敵軍時，若 Combat Mode 也到得了同一格就先改為 Combat Mode（5.4：換模式免費；4.4b：只有 Combat Mode 有 ZOC；Combat 面戰力較高）。
-- **內部存量的成本（v95）**：攻擊與 Overrun 評分另扣 `combat.attackerInternalCount × 2T × combatSupply`：以內部存量支付戰鬥補給的單位在 Supply Phase 由 Low 恢復要 2T（12.10e），v94 以前把它們當成免費。
+- **內部存量的成本（v95；v97 修正重複計費）**：攻擊與 Overrun 評分對使用內部存量（12.10）的攻擊者不重複扣 dump 消耗，僅於之後尚有己方 Supply Phase（`turnsLeft > 0`）時依 12.10e 計入恢復成本 `2T × combatSupply`（最後一回合為 `0T`）。
 - **砲兵 Combat／Move 模式控制（v92）**：採用零後悔 `artilleryUnitMode` 比較 `projectedReach(..., 'COMBAT')` 與 `projectedReach(..., 'MOVE')` 的最佳目的地評分：僅當 Combat 面最佳格不輸 Move 面超過 2 分且落在安全護衛射界內時轉／維持 `COMBAT`（取得約 2 倍砲擊戰力，且已在目標射界內原地展開時略過不必要的燃料支出），否則轉／維持 `MOVE`（保留 14 MP 機動跟上戰線）。護衛射界格另計 `support-effort (+4)`／`support-attack (+2)`。
 
 設施砲擊逐一計算 Facility Table 的六個等機率結果，再扣除實際供補成本。港口收益包括四次損壞上限與取整後的
@@ -152,7 +152,7 @@
   印刷戰力的增量。已消滅的固定單位只在己方 VP 點或原位置重建；重建後無法由補給支付的固定單位會被移除（v19）。
   13.5d 成對列由規則計價。
 - **補充與重建準備（v96 擴充）**：剩餘 ≥ 1 回合時，`REPLACEMENT` 單位以 `order = 2.5` 主動移動或乘鐵路靠近安全的 Combat Mode HQ（距離 ≤ 2、避開敵方 ZOC）。Move Mode 的 HQ 旁 2 格內有未用 Repl 且有可重建的機動單位或同格減員單位、且剩餘 > 3 回合或距前線 ≤ 8 格（v96）時，於移動前／後切回 Combat Mode 以便下回合重建（不破壞任何 trace）。
-- **增援**：Combat／HQ／Artillery 優先放在自己有 trace 的入場格，再比距離目標與威脅；Repl 放在 HQ 2 格內。
+- **增援**：Combat／HQ／Artillery 優先放在自己有 trace 的入場格，再比距離目標與威脅；Repl 優先放在 `COMBAT` 模式 HQ 2 格內（v97，`reinforcementHexes` 同時排除水域格）。
 
 ### 待決回應（`src/ai/decisions.ts`）
 
@@ -165,7 +165,7 @@
 | OPTION_SPLIT | 守目標點時僅在 `retreat === 0` 且吸收損失後仍有 step 存活（`combat.optionStepsLeft > 0`，v93）時少退優先，否則退卻保步；身為攻擊方而目標旁有己方持有、有戰鬥單位在上的目標點，且敵方之後還有回合時同理；攻擊戰的攻方（v88）與遭遇戰兩方（v91）攻擊對方持有的目標點、守方的損失加 option 不少於守方單位數、攻擊單位吸收後仍有 step 時，全以 step 損失吸收以保留前進資格；其他時候少損失優先 |
 | RETREAT_HEX | 見「補給保護」的撤退順序（v95：先避免超疊，必要時 `split`） |
 | DISPLACEMENT_HEX | 敵方威脅最低的格 |
-| ADVANCE_HEX | 見「補給保護」；對手仍有後續回合時不讓持有點的唯一守軍前進，但在最後玩家回合（無後續敵方回合）或無其他可進駐者且目標格 VP 嚴格高於原守點時允許前進奪點（v96）；非目標點只在威脅 < 8 時前進 |
+| ADVANCE_HEX | 見「補給保護」；對手仍有後續回合時不讓持有點的唯一守軍前進，但在最後玩家回合（無後續敵方回合）或無其他可進駐者且目標格 VP 嚴格高於原守點時允許前進奪點（v96）；僅當移動者原本在 trace 內時才將 `advanceTraceLost === 1 && !advanceMoverHasTrace` 視為僅移動者自身離 trace（v97）；非目標點只在威脅 < 8 時前進 |
 | BREAKDOWN_ABSORPTION | 每 step 價值最高的單位 |
 | 空中待決與其他 | 第一個合法選項，trace 標 `first-option` |
 
@@ -212,6 +212,7 @@
 - Tier 1 缺陷修正與 BARRAGE 效能／正確性修正（v93，使用者決定直接升級，2026-11-20：「先promote目前的fix」）：修正 7 項 Tier 1 高頻缺陷（戰鬥模式 `MA = 0` HQ 不再付燃料、`DEFENDER_TERRAIN` 改比 Combat Table 欄位索引、`STRAT` 接近敵軍／目標主動切回 `MOVE`、`OPTION_SPLIT` 守點前確認 `optionStepsLeft > 0`、`pickupFor`/`seaStep` 落實 12.2a 與釋放失敗預約、孤立駐軍改為專用救援卡車避免綁架全隊卡車與提前快取 `dryHqs`、規則層 `RESOLVING` 期間 `availableTokens` 停止重複扣除戰鬥補給）以及 5 項 BARRAGE 與戰鬥候選修正（移除 `combat.ts` `reserveInto` 造成之 `traceScopeCache` 失效與 $O(N^2)$ 重算、`barrageFollowUp` 改為單目標掃描消除 200 候選截斷並將最慢決策由 11.3 秒降至 42–179 ms、`combatCandidatesFor` 濾除無資格鄰接單位與檢查 2 格相鄰、`forecastBarrage` 依 10.0c 計算 `[1/2]`、`DECLARE_AIR_MISSION` 預覽改用 `airLaunchHex`）。40 局配對對戰凍結 `heuristic@92`：VP 每對 +1.10 ± 0.90（攻擊戰 +1.30、遭遇戰 +0.90）、Kill − Loss +1.93 ± 1.72、Supply +0.28 ± 0.35（[證據](../quality/evidence/ai-v93-tier1-barrage-2026-11-20/README.md)）。
 - 錯誤動作統計的五項修正（v95，使用者決定升級，2026-11-22：「promote, commit and push」；40 局開發批，未跑事先登記的獨立批）：v94 自我對戰 40 局的重播統計找到撤退進入友軍堆疊而超疊（20 局消滅 23 個整單位）、燃料付費方式不看成本與付了不動（約 40% 的燃料）、攻方刺蝟陣地幾乎都不會被攻擊（攻方 SP 支出的 22%）、Combat Mode 到得了卻以 Move Mode 貼敵、內部存量當成免費。修正見「補給保護」「後勤」與「戰鬥與砲擊」各節的 v95 標記。40 局配對對戰凍結 `heuristic@94`：VP 每對 +1.15 ± 0.81（攻擊戰 +1.80 ± 1.20、遭遇戰 +0.50 ± 1.11）、Kill − Loss +2.12 ± 1.43（攻擊戰 +4.15 ± 1.45）、Supply −0.05 ± 0.43；攻方每局燃料 201T → 134T、刺蝟陣地 74T → 19T、超疊消滅 0.7 → 0（[證據](../quality/evidence/ai-v95-census-fixes-2026-11-20/README.md)）。
 - 五項結構性缺陷修正（v96，使用者決定直接升級，2026-11-23：「撤銷 Batch 2，以 Batch 1 v2 為準升級」；40 局開發批，未跑事先登記的獨立批）：以 `heuristic@95` 40 局重播診斷找出並修正五項結構性 bug——（1）殘餘燃料浪費（`fuelOptions` 排除 `negationLocked`／已完動／築壕單位、Exploitation 跳過不可動單位、共付不含自己須 `saving >= 0`、`bestProjected` 過濾會被拒絕的離 trace 格）；（2）後方目標點 SP 黑洞（後方且在己方 trace 內的非 `-stock-` 目標點多餘 SP 開放卡車／鐵路／海運前送）；（3）`REPLACEMENT` 永遠不動（`order = 2.5` 移動與鐵路靠近 HQ，並將 HQ 重建準備放寬至 `turnsLeft > 3 || distToFront <= 8`）；（4）機動／履帶單位在 `MOVE` 道路可達範圍內誤進 0 防禦 `STRAT` 模式遭殲滅；（5）`ADVANCE_HEX` 最後玩家回合或無其他進駐者可換取更高 VP 時放行唯一守軍進駐敵方目標點。40 局配對對戰凍結 `heuristic@95`：VP 每對 +1.60 ± 0.94（t = +1.69；攻擊戰 +1.40 ± 0.73［t = +1.91］、遭遇戰 +1.80 ± 1.79）、Kill − Loss +2.13 ± 1.69（K/D 1.12 對 0.89）、Supply +0.20；`attacked-in-STRAT` −96%、`end-rear-obj-sp` −89%、`exploit-hq-fuel` −100%、`fuel-avoidable-total` −58%、`rebuild-steps` +50%（[證據](../quality/evidence/ai-v96-census-fixes-2026-11-23/README.md)）。
+- 九項逐一實測驗證的 bug 修正（v97，使用者決定直接升級，2026-11-23；12 項逐一單項對戰篩選保留 9 項、剔除 3 項，另跑 40 局合併確認批，未跑事先登記的獨立批）：（1）`reinforcementStep` 優先將到達補充置於 `COMBAT` 模式 HQ 2 格內且 `lifecycle.ts` 排除水域格；（2）`bestCombat` 取消內部存量攻擊者重複計入 dump 消耗（僅計 12.10e 恢復 `2T`，最後回合 `0T`）；（3）未加油的 Leg Combat／Truck Move 雙面戰鬥單位保持／切回免費 Leg `COMBAT` 面並於 `theater.ts` 以 `canMoveInMode` 判定可動性；（4）`RELIEF` 卸貨點改驗 `actions.drawReach(...).has(...)` 取代直線距離 `<= 2`；（5）`theater.ts` `STRAT` 中繼格舊硬編碼 `distance > 5` 對齊 `stratSafeDistance = 3`；（6）`chooseFuel` 移除過期整段 `notes.wouldMove` 快取；（7）`ADVANCE_HEX` 僅在移動者原於 trace 內時才將 `advanceTraceLost === 1 && !advanceMoverHasTrace` 視為僅移動者自身離 trace；（8）規則查詢 `queryHqThrow` 在 HQ 異地移動時改用 Move 面投送距離（OCS 5.4）；（9）規則查詢 `fuelOptions` 依 `FORMATION` 覆蓋單位數排序 `sources`。40 局合併確認批（種子 `9970000–9970309`）對凍結 `heuristic@96`：W-L-D 21-18-1、VP +0.20 ± 0.52（攻擊戰 +0.00、遭遇戰 +0.40）、Kill − Loss +1.07 ± 0.91（四組全正，K/D 1.063，攻擊戰 +1.65 ± 0.91［t = +1.82］）、Supply +0.05 ± 0.51（終局斷補 46 對 48），40 局補給與前進稽核皆 0 違例（[證據](../quality/evidence/ai-v97-bugfixes-2026-11-23/README.md)）。
 
 ### heuristic@88 採用的五項（攻擊戰）
 
@@ -300,6 +301,9 @@ heuristic@91 = heuristic@90 加下面兩項（使用者決定直接採用，2026
 | 修復 bug 後重測 v81–v82 三項策略（`combatSupplyPrice`、`terrainEffort`、`assaultStacking`） | 72 局配對消融（各 24 局／12 對，同種子對照 `heuristic@92` 基線 VP +1.92、K/D 1.36）：三項全負——`combatSupplyPrice` −0.25 ± 0.18（K/D 1.17）、`terrainEffort` −0.67 ± 1.32（K/D 1.18）、`assaultStacking` −0.83 ± 1.13（K/D 1.23） | 即使修復底層缺陷後，放寬戰鬥補給定價、按地形加碼主攻與解除主攻擁擠懲罰仍誘發低效攻堅或過度堆疊；全部移除，不納入標準策略（[紀錄](../quality/evidence/ai-v92-bugfix-artillery-2026-11-19/README.md)） |
 | 提高 `stratSafeDistance`（3 → 5）搭配漸進懲罰（v96 開發 Batch 1 v1） | 40 局對凍結 v95：VP +0.00（9/6/5），三個嚴重負離群對合計 −27 pair-VP（`9820006/7 −13`、`9820302/3 −8`、`9820306/7 −6`） | 拖慢第 1 回合機動節奏，且距敵 6 格的機動單位仍會被敵軍追上殲滅；改維持 `stratSafeDistance = 3`，並在 `MOVE` 道路可達範圍內直接不進 `STRAT`（v96） |
 | 未拆解消融即合併套用三項行為調整（v96 開發 Batch 2：單獨 `MOVE` 貼敵雙倍扣分、砲兵護衛 4 格＋HQ 3 格未護衛＋距敵 ≤ 6 格 HQ 轉 `COMBAT`、放寬地面砲擊門檻） | 40 局對凍結 v95：VP +1.35 ± 1.47（攻擊戰 −0.10），VP 劣於純 Batch 1 v2（+1.60 ± 0.94、攻擊戰 +1.40）；再試撤銷距敵 ≤ 6 格 HQ 轉 `COMBAT` 的 40 局更跌至 −0.20（總斷補損耗 +108%） | 重踩已禁用的「砲兵護衛 4 格」，且將多項行為取捨與 bugfix 綁在一起；已撤銷，後續改以單項 bugfix 逐項驗證 |
+| `knowledge.ts` 納入 HQ（5/1）與砲兵（1）印刷防禦戰力（v97 單項測試 Bug #5） | 40 局對凍結 v96（`9860000–9860309`）：VP −0.35 ± 0.90（遭遇戰 −1.50、攻擊戰 +0.80）、Kill − Loss −0.82 ± 1.98（K/D 0.84 對 1.19） | 膨脹 `hiddenCounterStrength` 對所有隱藏堆的估計，並使 `planTargets`/`contact` 停止追殺與清除無 ZOC 的敵方 HQ；已撤銷（[證據](../quality/evidence/ai-v97-bugfixes-2026-11-23/README.md)） |
+| 暴露（`d ≤ 2`）或無補給來源的 HQ 撤離前先切回 `MOVE` 模式（v97 單項測試 Bug #3） | 40 局對凍結 v96（`9880000–9880309`）：VP +0.50 ± 0.86（遭遇戰 −0.10），但 Supply −0.70 ± 0.39（t = −1.78；終局斷補 66 對 38 [+74%]、陣亡 HQ 42 對 37） | 剝奪受困 HQ 的 5 倍防禦與長距投送，導致更多 HQ 被擊毀與大量友軍斷補；已撤銷（[證據](../quality/evidence/ai-v97-bugfixes-2026-11-23/README.md)） |
+| `plannedAttack`／`chooseEffort`／`planCuts` 排除 `defensiveOnly` 單位（v97 單項測試 Bug #6） | 40 局對凍結 v96（`9900000–9900309`）：VP +0.10 ± 0.98，但**攻擊戰 −1.70**（`0/6/4`，0 勝對）、Kill − Loss −1.02 ± 1.42 | 使軸心戰區群奪點機率跌破 `THEATER_MIN_PROBABILITY = 0.25` 並讓反戰車／工兵單位留在後方無法跟進前線；已撤銷（[證據](../quality/evidence/ai-v97-bugfixes-2026-11-23/README.md)） |
 
 **Extender 計畫（試過但不採用）**（權重 `extenderPlan`，保留、預設 0；`bot-extender`，[改進 WBS](../roadmap/19-ai-strategy-improvement-wbs.md) S13）：攻擊戰的攻方在 Movement Phase 規劃全場唯一的一個 Extender（12.7）。
 - **何時規劃**：有攻方未持有的目標，從現有補給源直接取得補給的每一格（HQ 站在那裡才有補給）都在 HQ 投送範圍外，而且攻方有至少 5 點空卡車（載貨的不能組，12.7d）時。剩不到兩個 Game Turn、或已有 Extender 時不規劃。

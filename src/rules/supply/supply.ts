@@ -660,10 +660,13 @@ export const queryHqThrow = (state: GameState, actorId: PlayerId, hqId: PieceId,
   const onLand = targetHex !== undefined && !targetHex.terrainDefinitionIds.some((terrain) => String(terrain) === 'terrain:water');
   const relocated = fromHexId !== hexOf(hq);
   const canThrow = onLand && (relocated || hq.mode !== 'STRAT');
-  const mobility = hqMobility(state, hq);
+  // 5.4: an HQ relocating to another Hex moves in Move Mode (Combat Mode has MA 0) and ends the phase on its Move face.
+  const hasMoveFace = definitionOf(state, hq)?.faces.some(({ id }) => id === 'move') ?? false;
+  const probe = relocated && hasMoveFace ? { ...hq, mode: 'MOVE' as const, currentFaceId: 'move' as typeof hq.currentFaceId } : hq;
+  const mobility = hqMobility(state, probe);
   const range = state.configuration.supplyDrawRangeTicks;
   const fed = canThrow && friendlySourceHexes(state, actorId).some((source) => reaches(supplyPathCosts(state, actorId, source, mobility, range), fromHexId));
-  const thrown = fed ? withAdjacent([supplyPathCosts(state, actorId, fromHexId, mobility, throwRangeTicks(state, hq))]) : new Set<HexId>();
+  const thrown = fed ? withAdjacent([supplyPathCosts(state, actorId, fromHexId, mobility, throwRangeTicks(state, probe))]) : new Set<HexId>();
   const hexIds = state.scenario.mapDefinition.hexes
     .filter(({ id, terrainDefinitionIds }) => thrown.has(id) && !terrainDefinitionIds.some((terrain) => String(terrain) === 'terrain:water')).map(({ id }) => id);
   const servableIds = state.pieceState.pieces.filter((piece) => piece.ownerId === actorId && piece.location.kind === 'ON_MAP'

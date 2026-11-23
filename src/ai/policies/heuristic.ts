@@ -153,12 +153,25 @@ const theaterEfforts = (context: BotDecisionContext, situation: Situation, facts
   const reserved = reliefHexes.length === 0 ? [] : situation.own.filter(({ piece }) => piece.role === 'TRUCK' && !forExtender.includes(piece.id))
     .sort((left, right) => nearestRelief(left.hexId) - nearestRelief(right.hexId) || String(left.piece.id).localeCompare(String(right.piece.id)))
     .slice(0, reliefHexes.length).map(({ piece }) => piece.id);
+  const canFuelUnit = new Map<PieceId, boolean>();
+  const hasFuelFor = (unit: OwnUnit): boolean => {
+    let value = canFuelUnit.get(unit.piece.id);
+    if (value === undefined) {
+      value = combatUnitHasFuel(context, facts, unit, context.actions.feedCoverage(unit.piece.id));
+      canFuelUnit.set(unit.piece.id, value);
+    }
+    return value;
+  };
   const plan = allocateTheater(situation, context.actions, new Set([...garrisons, ...reserved, ...forExtender]), (piece) => knowledge.profile(piece)?.actionRating ?? 0, discount,
-    (unit, hexId, defended) => combatUnitMode(situation, facts, unit, { hexId, purpose: defended ? 'ASSAULT' : 'CAPTURE' }, w),
+    (unit, hexId, defended) => combatUnitMode(situation, facts, unit, { hexId, purpose: defended ? 'ASSAULT' : 'CAPTURE' }, w, hasFuelFor(unit)),
     (truck) => truckCapacityTokens(facts, truck), w.hqBridge > 0,
     // exploitationFixedLogistics: trucks and HQs do not move in the Exploitation Phase (11.0a), so nothing they would bring counts.
     !(w.exploitationFixedLogistics > 0 && context.view.projection?.sequence.phase !== 'MOVEMENT'),
-    w.hqAdvanceTrace, THEATER_MIN_PROBABILITY);
+    w.hqAdvanceTrace, THEATER_MIN_PROBABILITY,
+    (unit, mode) => {
+      const face: 'combat' | 'move' = mode === 'COMBAT' ? 'combat' : mode === 'MOVE' || mode === 'STRAT' ? 'move' : (unit.piece.currentFaceId === 'combat' ? 'combat' : 'move');
+      return !needsFuelOnFace(facts, unit, face) || hasFuelFor(unit);
+    });
   const groups = plan.groups.filter(({ chance }) => chance >= THEATER_MIN_PROBABILITY);
   const hqs = plan.hqs.filter(({ objective }) => groups.some(({ hexId }) => hexId === objective));
   const trucks = plan.trucks.filter(({ objective }) => groups.some(({ hexId }) => hexId === objective));
@@ -277,8 +290,20 @@ const moveFaceMa = (facts: BotGameFacts, unit: OwnUnit): number => {
   return Number(step?.movementPointTicks ?? 0) / 4;
 };
 
+/** Whether `unit` is already fueled or can draw fuel for a motorized face this step (12.5a). */
+const combatUnitHasFuel = (context: BotDecisionContext, facts: BotGameFacts, unit: OwnUnit, feeds: readonly FeedSource[]): boolean => {
+  const currentFace = unit.piece.currentFaceId === 'combat' ? 'combat' : 'move';
+  const currentNeedsFuel = needsFuelOnFace(facts, unit, currentFace);
+  return (currentNeedsFuel && context.actions.movementRange(unit.piece.id).length > 0)
+    || context.actions.candidates('PAY_FUEL', unit.piece.id).length > 0
+    || (!currentNeedsFuel && feeds.some(({ tokens, hexIds }) => tokens > 0 && hexIds.includes(unit.hexId)));
+};
+
 /** The mode a combat unit takes as it begins to move (5.4): Combat near the enemy or its assault, Strat far behind. */
-const combatUnitMode = (situation: Situation, facts: BotGameFacts, unit: OwnUnit, target: Target | undefined, w: HeuristicWeights): OcsMode | null => {
+const combatUnitMode = (situation: Situation, facts: BotGameFacts, unit: OwnUnit, target: Target | undefined, w: HeuristicWeights, canFuel = true): OcsMode | null => {
+  // Never flip an unfueled Leg-Combat / Truck-Move unit (e.g. US Inf Div, Ge PzGren) onto its immobile Truck face;
+  // if already stranded on an unfueled Truck face, flip back to its free-moving Leg Combat face (12.5a).
+  if (!canFuel && needsFuelOnFace(facts, unit, 'move') && !needsFuelOnFace(facts, unit, 'combat')) return 'COMBAT';
   const enemyDistance = situation.nearestEnemy(unit.hexId).distance;
   const assaultClose = target?.purpose === 'ASSAULT' && hexesBetween(unit.hexId, target.hexId) <= w.combatModeDistance + 1;
   const blockedCapture = target?.purpose === 'CAPTURE' && situation.enemy.get(target.hexId)?.hasCombatUnit
@@ -386,8 +411,6 @@ interface StepNotes {
   extender?: ExtenderPlan | null;
   /** extenderPlan: the Extender was formed this step; its other trucks go back to hauling. */
   extenderFormed?: boolean;
-  /** heuristic@95: whether each unit, fueled, would move rather than stay (the fuel method is priced by the units it serves). */
-  wouldMove?: Map<PieceId, boolean>;
 }
 
 /** What a truck is doing this Movement Segment (heuristic@78). Its actions run back to back (6.1g), leg after leg. */
@@ -1194,8 +1217,8 @@ const truckStep = (context: BotDecisionContext, situation: Situation, facts: Bot
         return toward ? { next: { kind: 'DONE' }, decision: decision(toward.action, `truck toward ${best ?? center}`, toward.terms) } : { next: { kind: 'DONE' } };
       }
       case 'RELIEF': {
-        // Unload beside the cut-off units even with the enemy close: that SP is what lets them eat and fuel (12.6c, 12.5).
-        if (hexesBetween(unit.hexId, leg.hexId) <= w.reliefRadius) {
+        // Unload beside the cut-off units only where SP actually reaches them (12.3a/d: drawReach, not raw hex distance).
+        if (hexesBetween(unit.hexId, leg.hexId) <= w.reliefRadius && actions.drawReach(unit.hexId).has(String(leg.hexId))) {
           const unload = [...actions.candidates('UNLOAD_SUPPLY', id)].sort((left, right) =>
             (right.kind === 'UNLOAD_SUPPLY' ? right.tokens : 0) - (left.kind === 'UNLOAD_SUPPLY' ? left.tokens : 0))[0];
           if (unload) {
@@ -1211,9 +1234,11 @@ const truckStep = (context: BotDecisionContext, situation: Situation, facts: Bot
         }
         if (leg.driven) return { next: { kind: 'DONE' } };
         const allMoves = moves();
-        // Prefer a legal unloading site (13.2f: friendly combat unit or dump) within reliefRadius that still leaves MP to unload.
+        // Prefer a legal unloading site (13.2f: friendly combat unit or dump) whose SP reaches the cut-off hex (12.3a/d) and leaves MP to unload.
         const unloadSites = [...new Set(situation.own
-          .filter((other) => (situation.isCombatUnit(other) || other.piece.role === 'DUMP') && hexesBetween(other.hexId, leg.hexId) <= w.reliefRadius)
+          .filter((other) => (situation.isCombatUnit(other) || other.piece.role === 'DUMP')
+            && hexesBetween(other.hexId, leg.hexId) <= w.reliefRadius
+            && actions.drawReach(other.hexId).has(String(leg.hexId)))
           .map(({ hexId }) => hexId))]
           .sort((left, right) =>
             Number(situation.nearestEnemy(left).distance <= 1) - Number(situation.nearestEnemy(right).distance <= 1)
@@ -1776,13 +1801,13 @@ const movementStep = (context: BotDecisionContext, situation: Situation, facts: 
   const chooseFuel = (unit: OwnUnit): GameAction | undefined => {
     const preview = context.actions.fuelPreview(unit.piece.id);
     const single = preview.find(({ method }) => method === 'SINGLE_UNIT')?.tokens ?? FUEL_COSTS.singleUnit;
+    const wouldMoveCache = new Map<PieceId, boolean>();
     const wouldMove = (pieceId: PieceId): boolean => {
-      notes.wouldMove ??= new Map();
-      let value = notes.wouldMove.get(pieceId);
+      let value = wouldMoveCache.get(pieceId);
       if (value === undefined) {
         const other = situation.own.find(({ piece }) => piece.id === pieceId);
         value = other !== undefined && !notes.done.has(pieceId) && wantsToMove(other) && bestProjected(other) !== null;
-        notes.wouldMove.set(pieceId, value);
+        wouldMoveCache.set(pieceId, value);
       }
       return value;
     };
@@ -1832,7 +1857,7 @@ const movementStep = (context: BotDecisionContext, situation: Situation, facts: 
       notes.modeSet.add(id);
       // defenderCut: a cutting unit moves in Combat Mode, as its reach was planned, and exerts its ZOC there (4.5).
       let wanted: OcsMode | null = unit.piece.role === 'COMBAT' && notes.cutPlan?.has(id) ? 'COMBAT'
-        : unit.piece.role === 'COMBAT' ? combatUnitMode(situation, facts, unit, target, w)
+        : unit.piece.role === 'COMBAT' ? combatUnitMode(situation, facts, unit, target, w, combatUnitHasFuel(context, facts, unit, unitFeeds(unit)))
         : unit.piece.role === 'ARTILLERY' ? artilleryUnitMode(context, situation, facts, unit, front, effort, artilleryEngaged, unitCoverage(unit), direct, unitFeeds(unit), notes, w, situation.turnsLeft > 0 || context.view.projection!.sequence.playerTurnIndex === 0)
         // An HQ with the army stays in Combat Mode to rebuild units (13.5a); one far behind moves up in Move Mode.
         // A placed HQ moves in Move Mode, as its reach was planned; it throws in either (12.6e).
@@ -2065,15 +2090,20 @@ const bestCombat = (context: BotDecisionContext, situation: Situation, facts: Bo
     const defenderSteps = Math.max(1, (enemy?.pieces ?? []).filter(({ role }) => role === 'COMBAT' || role === 'ARTILLERY' || role === 'HQ')
       .reduce((total, piece) => total + (knowledgeOf(facts).profile(piece)?.steps ?? 1), 0) + (enemy?.hidden ?? 0) * 2);
     const vacate = Math.min(1, (forecast.defenderLosses + forecast.defenderOptions * w.vacateOptionShare) / defenderSteps);
+    const ownById = new Map(situation.own.map((u) => [String(u.piece.id), u]));
+    const internalDeclaredTokens = action.attackerSupply
+      .filter((choice) => choice.method === 'INTERNAL')
+      .reduce((total, choice) => total + (ownById.get(String(choice.pieceId))?.piece.remainingSteps ?? 0), 0);
+    const dumpSupplyTokens = Math.max(0, forecast.supplyTokens - internalDeclaredTokens);
     const terms: BotScoreTerm[] = [
       { term: 'defender-steps', value: forecast.defenderLosses * w.defenderLoss + forecast.defenderOptions * w.defenderOption },
       { term: 'attacker-steps', value: -(forecast.attackerLosses * w.attackerLoss + forecast.attackerOptions * w.attackerOption) },
-      { term: 'supply', value: -forecast.supplyTokens * w.combatSupply },
+      { term: 'supply', value: -dumpSupplyTokens * w.combatSupply },
     ];
-    // heuristic@95: combat supply from internal stocks (12.10) is paid later: recovering a Low unit costs 2T in the Supply
-    // Phase (12.10e). heuristic@1-94 counted such attackers as free.
+    // 12.10e: combat supply from internal stocks (12.10) is not drawn from a dump now; recovering a Low unit costs
+    // 2T in a later Supply Phase (0T on the final turn when no friendly Supply Phase remains).
     const internal = Number(combatFacts.find((entry) => entry.key === 'combat.attackerInternalCount')?.value ?? 0);
-    if (internal > 0) terms.push({ term: 'internal-stocks', value: -internal * INTERNAL_RECOVERY_TOKENS * w.combatSupply });
+    if (internal > 0 && situation.turnsLeft > 0) terms.push({ term: 'internal-stocks', value: -internal * INTERNAL_RECOVERY_TOKENS * w.combatSupply });
     const effortTarget = effort?.hexId === action.targetHexId;
     if (objective && objective.controllerId !== situation.playerId) {
       terms.push({ term: 'objective', value: vacate * contestedVp(objective) * w.objectiveTaken * (effortTarget ? w.assaultObjective : 1) });
@@ -2393,7 +2423,10 @@ const reinforcementStep = (context: BotDecisionContext, situation: Situation, fa
   const aim = goals.length > 0 ? goals : front ? [front] : [];
   const projection = context.view.projection!;
   const roleOf = new Map(projection.stacks.flatMap(({ pieces }) => pieces).map((piece) => [String(piece.id), piece.role]));
-  const hqs = situation.own.filter(({ piece }) => piece.role === 'HQ').map(({ hexId }) => hexId);
+  const allHqs = situation.own.filter(({ piece }) => piece.role === 'HQ');
+  const combatHqs = allHqs.filter(({ piece }) => piece.mode === 'COMBAT' || (piece.mode === 'DG' && piece.currentFaceId === 'combat'));
+  // 13.5a: only a Combat-Mode HQ can rebuild units this Reinforcement Phase; prefer placing Repls within 2 hexes of one.
+  const hqs = (combatHqs.length > 0 ? combatHqs : allHqs).map(({ hexId }) => hexId);
   const traces = new Map<PieceId, ReadonlySet<string>>();
   const scored = placements.map((action) => {
     const hexId = action.kind === 'PLACE_REINFORCEMENT' ? action.hexId : ('' as HexId);
@@ -2522,7 +2555,7 @@ export const createHeuristicPolicy = (facts: BotGameFacts, options: HeuristicPol
   const choose = decide(facts, options.weights ?? DEFAULT_HEURISTIC_WEIGHTS);
   return {
     id: 'heuristic',
-    version: options.label === undefined ? '96' : `96+${options.label}`,
+    version: options.label === undefined ? '97' : `97+${options.label}`,
     decide: (context) => {
       const sink = options.debug;
       debug = sink ? (line) => sink(`${context.memory.stepKey} ${String(context.playerId).split(':').at(-1)} ${line}`) : null;

@@ -259,7 +259,10 @@ export const respondToDecision = (context: BotDecisionContext, situation: Situat
           }
         }
       }
-      const isSuppliedAdvance = ({ option }: { option: Option }): boolean => {
+      const startedInTrace = (unit: OwnUnit | undefined): boolean => unit !== undefined
+        && (typeof context.actions.traceCoverage !== 'function'
+          || context.actions.traceCoverage(unit.piece.id).hexIds.includes(unit.hexId));
+      const isSuppliedAdvance = ({ option, unit }: { option: Option; unit: OwnUnit | undefined }): boolean => {
         const action = actions.find(a => a.kind === 'RESPOND_DECISION' && a.choiceId === option.id);
         if (!action) return false;
         const explanation = context.actions.explain(action).explanation;
@@ -268,8 +271,12 @@ export const respondToDecision = (context: BotDecisionContext, situation: Situat
         // advanceUnfunded: the attacker of an attack engagement enters an objective it has just emptied without the next
         // ration in hand; its Movement Phase comes before its next Supply Phase (S8.1 of the improvement WBS).
         const unfunded = advanceUnfunded > 0 && objective && situation.attack && !situation.defending;
+        // Only treat advanceTraceLost === 1 as "just the mover" when the mover itself started in trace and ended out of it.
+        const onlyMoverLostTrace = value('supply.advanceTraceLost') === 1
+          && value('supply.advanceMoverHasTrace') === false
+          && startedInTrace(unit);
         return explanation.allowed && (situation.turnsLeft <= 0 || unfunded || value('supply.advanceFunded') === true) && value('supply.advanceFeedLost') === 0
-          && (value('supply.advanceTraceLost') === 0 || value('supply.advanceMoverHasTrace') === false && value('supply.advanceTraceLost') === 1);
+          && (value('supply.advanceTraceLost') === 0 || onlyMoverLostTrace);
       };
       let supplied = free.filter(isSuppliedAdvance);
       // Into an enemy objective, if no non-garrison attacker can advance, allow a lone garrison on a strictly lower-VP

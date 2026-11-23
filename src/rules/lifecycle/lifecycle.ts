@@ -298,7 +298,10 @@ const computeReinforcementHexes = (state: GameState, playerId: PlayerId, pieceId
     }
     const enemyHexes = new Set(state.pieceState.pieces.flatMap((other) =>
       other.ownerId !== playerId && other.location.kind === 'ON_MAP' ? [other.location.hexId] : []));
-    const nearHq = state.scenario.mapDefinition.hexes.map(({ id }) => id).filter((hexId) => near.has(hexId) && !enemyHexes.has(hexId));
+    const nearHq = state.scenario.mapDefinition.hexes
+      .filter(({ id, terrainDefinitionIds }) => near.has(id) && !enemyHexes.has(id)
+        && !terrainDefinitionIds.some((terrain) => String(terrain) === 'terrain:water'))
+      .map(({ id }) => id);
     return [...new Set([...reinforcementHexes(state, playerId, null), ...nearHq])].sort();
   }
   // 13.6: reinforcing aircraft arrive Active on any friendly Air Base, within its stacking limit (13.6a, 14.2a).
